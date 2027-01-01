@@ -194,6 +194,20 @@ class HarnessTools:
             self.handoff = None
             contract = tx.get(self.case).task
             task = assignment(contract, role, messages, self.initial)
+            knowledge = self.hooks.get("knowledge_files")
+            if knowledge and {"bash", "read_evidence"} <= self.menu.keys():
+                knowledge.attach(tx, self.actor)
+                task["evidence_index"] = (
+                    "/workspace/evidence/evidence.json lists authorized excerpts. "
+                    "Paths are relative to observations. Use read_evidence for exact lines. "
+                    "Seeing a locator does not establish delivery of its text."
+                )
+                if graph is not None:
+                    task["cognition_files"] = (
+                        "Read /workspace/cognition/graph.md or graph.json for this task. "
+                        "Visibility grants no citation or editing rights. "
+                        "Check original evidence and seek counterevidence independently."
+                    )
             if self.ledger_path:
                 task["diagnostic_ledger"] = "/workspace/topology/ledger.json"
             if contract.excluded_fault_targets:
@@ -468,6 +482,14 @@ class HarnessTools:
                     self.hooks["expand_topology"](tx, self.case)
                 if fresh or name in {"query_topology", "trace_path", "update_ledger"}:
                     self.sync_ledger(tx)
+            if knowledge := self.hooks.get("knowledge_files"):
+                if event["outcome"] == "EXECUTED" and name in {"record_evidence", "read_cli"}:
+                    knowledge.refresh_evidence(tx)
+                if event["outcome"] in {"EXECUTED", "ACCEPTED"} and name in {
+                    "update_claim", "update_hypothesis", "retract_relation", "request", "report",
+                    "record_topology", "correct_topology", "handoff",
+                }:
+                    knowledge.refresh_graph(tx, self.actor)
             if last:
                 tx.end_turn(self.case, turn)
             feedback = event.get("feedback", {})
@@ -661,3 +683,7 @@ async def run_harness_case(store, case_id, roles, hooks, model, limits, finish):
                 for row in tx.instances(case_id).values():
                     if row["turn"]:
                         tx.end_turn(case_id, row["turn"])
+            if knowledge := hooks.get("knowledge_files"):
+                with store.transaction(write=False) as tx:
+                    knowledge.refresh_evidence(tx)
+                    knowledge.refresh_graph(tx, tx.execution(case_id)[0])

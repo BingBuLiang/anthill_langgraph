@@ -1,16 +1,21 @@
 """Offline DSH domain callbacks with real case, archive and ledger transactions."""
 
 import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 from test_ca_a_structural_discovery import RecordedInventory, query, read
-from test_runtime_evaluation import CASE, GDA
+from test_runtime_evaluation import CASE, GDA, HVA
+from test_structural_assertions_k4 import SCOPING, record_nodes
 
 from anthill.agents.workspace import WorkspaceConfig
 from anthill.ctbench.session import CTBenchEnvironment, CTBenchSession
 from anthill.entrypoints.application import VerificationCaseApplication
 from anthill.entrypoints.input import StartDiagnosisCommand
 from anthill.host.budget import BudgetResource
+from anthill.host.history import material_delivered
 from anthill.host.policy import HostPolicy
 from anthill.host.topology_view import TopologyView
 from anthill.infrastructure.agent_backends.harness import HarnessBackend
@@ -36,10 +41,19 @@ class Offline(HarnessBackend):
         assert tools.hooks["project"] is None
         assert "recall_context" not in tools.menu
         content = [dict(type="text", text=prompt)]
-        for i, (name, args) in enumerate(self.actions):
+        actions = self.actions[tools.role] if isinstance(self.actions, dict) else self.actions
+        task = json.loads(prompt)
+        assert "/workspace/evidence/evidence.json" in task["evidence_index"]
+        assert ("cognition_files" in task) == (tools.role != SCOPING)
+        for i, (name, args) in enumerate(actions):
+            if callable(args):
+                args = args()
             uid = f"call{i}"
             wire = json.dumps(dict(messages=[dict(role="user", content=content)]))
             result = await tools.invoke([(name, args, uid)], 0, wire.encode())
+            if tools.yielded:
+                assert result["outcome"] == "ACCEPTED", result
+                return
             assert result["status"] not in {"FAILED", "REJECTED"}, result
             content = [
                 dict(
@@ -51,7 +65,7 @@ class Offline(HarnessBackend):
         raise TimeoutError  # Stop at the end of the scripted responses.
 
 
-async def run(tmp_path, captures, actions, *, live=False, mode="adaptive"):
+async def run(tmp_path, captures, actions, *, live=False, mode="adaptive", root=GDA):
     client = RecordedInventory(captures)
     for device, commands in captures.items():
         folder = tmp_path / "2" / device
@@ -68,7 +82,7 @@ async def run(tmp_path, captures, actions, *, live=False, mode="adaptive"):
     app = VerificationCaseApplication(
         environment=env,
         domain_store=store,
-        root=GDA,
+        root=root,
         workspace=config,
         topology_mode=mode,
         allow_model_raw_output=True,
@@ -132,9 +146,12 @@ async def test_live_refresh(tmp_path, monkeypatch):
     monkeypatch.setattr(CTBenchSession, "read", refresh)
     captures = {"EXAMPLE": {VRRP: MASTER}}
     lookup = query(layer="functional")
+    record = ("record_evidence", dict(observation_id="O1", line_ranges=[[1, 2]]))
     store, reads = await run(
-        tmp_path, captures, [read(VRRP), lookup, read(VRRP), lookup], live=True
+        tmp_path, captures, [read(VRRP), record, lookup, read(VRRP), lookup], live=True
     )
+    evidence = json.loads((tmp_path / "work/evidence/evidence.json").read_text())["evidence"]
+    assert evidence["E1"]["observation_id"] == "O1" and evidence["E1"]["path"] is None
     assert len(reads) == 2
     with store.transaction() as tx:
         pages = [
@@ -154,3 +171,159 @@ async def test_live_refresh(tmp_path, monkeypatch):
         assert not invalid.outputs and invalid.gaps == 1
         tx.record(CASE, kind="runtime_epochs", config_epoch="new", state_epoch="new")
         assert not TopologyView().select(tx, CASE).outputs
+
+
+async def test_case_files_shared_across_handoff_and_verification(tmp_path):
+    actions = {
+        SCOPING: [
+            record_nodes(
+                ["task:question"],
+                dict(id="EXAMPLE", type="device"),
+                basis="unresolved",
+                note="Check physical attachment.",
+            ),
+            ("handoff", dict(receiver=GDA, references=["EXAMPLE"])),
+        ],
+        GDA: [
+            ("record_evidence", dict(path="EXAMPLE/display_version.txt", line_ranges=[[1, 1]])),
+            ("read_evidence", dict(evidence_id="E1")),
+            (
+                "update_hypothesis",
+                dict(
+                    hypotheses=[
+                        dict(mechanism="An interface fault may break reachability.", sources=["E1"])
+                    ]
+                ),
+            ),
+            ("request", dict(receiver=HVA, hypothesis="H1")),
+        ],
+        HVA: [query(layer="functional")],
+    }
+    captures = {"EXAMPLE": {VRRP: MASTER, "display version": "Example device version\n"}}
+    store, _ = await run(tmp_path, captures, actions, root=SCOPING)
+    root = tmp_path / "work"
+    evidence = root / "evidence/evidence.json"
+    assert "Example device version" not in evidence.read_text()
+    entry = json.loads(evidence.read_text())["evidence"]["E1"]
+    assert entry["path"] == "EXAMPLE/display_version.txt" and entry["registered_by"] == "A2"
+    assert not (root / "A1/cognition").exists()
+    for actor in ("A1", "A2", "A3"):
+        assert (root / actor / "evidence/evidence.json").samefile(evidence)
+        assert not evidence.stat().st_mode & 0o222
+    for actor in ("A2", "A3"):
+        for name in ("graph.json", "graph.md"):
+            file = root / "cognition" / name
+            assert (root / actor / "cognition" / name).samefile(file)
+            assert not file.stat().st_mode & 0o222
+    graph = json.loads((root / "cognition/graph.json").read_text())
+    assert graph["hypotheses"][0]["ref"] == "H1@1"
+    assert graph["relations"][0]["source"] == "E1"
+    assert not graph["pending"]
+    with store.transaction() as tx:
+        assert "E1" not in material_delivered(tx, CASE, "A3")
+
+
+async def test_verifier_graph_updates_without_topology(tmp_path):
+    root = tmp_path / "work"
+
+    def read_source():
+        graph = json.loads((root / "A2/cognition/graph.json").read_text())
+        assert graph["pending"] == [dict(hypothesis="H1@1", verifier="A2")]
+        return dict(evidence_id="E1")
+
+    def revise():
+        graph = json.loads((root / "A1/cognition/graph.json").read_text())
+        assert graph["reports"][0]["applicable"] and not graph["pending"]
+        return dict(hypotheses=[dict(ref="H1@1", mechanism="A VRRP election fault.")])
+
+    def report():
+        actions[GDA] = [("update_hypothesis", revise)]
+        graph = json.loads((root / "A1/cognition/graph.json").read_text())
+        assert graph["claims"][0]["ref"] == "C1@1"
+        return dict(
+            request_id="Q1",
+            references=["C1"],
+            coverage="PARTIAL",
+            verdict="SUPPORTED",
+            reason="State only.",
+        )
+
+    actions = {
+        GDA: [
+            (
+                "record_evidence",
+                dict(path="EXAMPLE/display_vrrp_verbose.txt", line_ranges=[[1, 3]]),
+            ),
+            ("read_evidence", dict(evidence_id="E1")),
+            (
+                "update_hypothesis",
+                dict(hypotheses=[dict(mechanism="A VRRP fault.", sources=["E1"])]),
+            ),
+            ("request", dict(receiver=HVA, hypothesis="H1")),
+        ],
+        HVA: [
+            ("read_evidence", read_source),
+            ("update_claim", dict(claims=[dict(statement="VRRP | Master", sources=["E1"])])),
+            ("report", report),
+        ],
+    }
+    await run(tmp_path, {"EXAMPLE": {VRRP: MASTER}}, actions, mode="disabled")
+    graph = json.loads((root / "cognition/graph.json").read_text())
+    assert not graph["pending"]
+    assert graph["hypotheses"][0]["ref"] == "H1@2"
+    assert graph["history"][0]["ref"] == "H1@1"
+    assert all(edge["target"] != "H1@1" for edge in graph["relations"])
+    assert graph["reports"] == [
+        dict(
+            hypothesis="H1@1",
+            verifier="A2",
+            coverage="PARTIAL",
+            verdict="SUPPORTED",
+            claims=["C1@1"],
+            applicable=False,
+        )
+    ]
+    assert "VRRP &#124; Master" in (root / "A1/cognition/graph.md").read_text()
+
+
+@pytest.mark.skipif(not os.getenv("TEST_NATIVE_BASH"), reason="requires isolated Docker image")
+async def test_shared_file_reads_do_not_deliver_sources():
+    def bash(command):
+        return "bash", dict(purpose="Inspect the shared files.", command=command)
+
+    inspect = bash(
+        "set -e; cat ../evidence/evidence.json ../cognition/graph.md; "
+        "if echo bad >> ../evidence/evidence.json; then exit 10; fi; "
+        "if echo bad >> ../cognition/graph.json; then exit 11; fi; echo checked"
+    )
+    actions = {
+        GDA: [
+            inspect,
+            (
+                "record_evidence",
+                dict(path="EXAMPLE/display_vrrp_verbose.txt", line_ranges=[[1, 3]]),
+            ),
+            ("read_evidence", dict(evidence_id="E1")),
+            (
+                "update_hypothesis",
+                dict(hypotheses=[dict(mechanism="A VRRP fault.", sources=["E1"])]),
+            ),
+            inspect,
+            ("request", dict(receiver=HVA, hypothesis="H1")),
+        ],
+        HVA: [inspect, query(layer="functional")],
+    }
+    # Docker Desktop shares the home directory, but not necessarily pytest's temp root.
+    with TemporaryDirectory(dir=Path.home()) as directory:
+        store, _ = await run(Path(directory), {"EXAMPLE": {VRRP: MASTER}}, actions)
+        with store.transaction() as tx:
+            results = [
+                e["feedback"]
+                for e in tx.diagnosis_events(CASE)
+                if e["kind"] == "action" and e["name"] == "bash"
+            ]
+            assert len(results) == 3
+            assert all(r["exit_code"] == 0 and "checked" in r["output"] for r in results)
+            assert "H1@1" not in results[0]["output"]
+            assert all("H1@1" in r["output"] and "E1" in r["output"] for r in results[1:])
+            assert "E1" not in material_delivered(tx, CASE, "A2")

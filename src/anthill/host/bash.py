@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+from hashlib import sha256
 from uuid import uuid4
 
 from pydantic import Field, StrictInt
@@ -44,6 +45,29 @@ class Worker:
         self.lock = asyncio.Lock()
         self.process = None
         self.volume = False
+        self.knowledge_version = None
+
+    async def sync_knowledge(self):
+        # Desktop bind mounts can briefly expose the replaced inode or ENOENT.
+        # Check only Host-owned files, never retry the Agent's command.
+        root = self.topology.parent
+        checks = "".join(
+            f"{sha256((root / name).read_bytes()).hexdigest()}  /workspace/{name}\n"
+            for name in ("evidence/evidence.json", "cognition/graph.json", "cognition/graph.md")
+            if (root / name).is_file()
+        )
+        if checks and checks != self.knowledge_version:
+            await docker(
+                "exec",
+                self.name,
+                "sh",
+                "-c",
+                'for i in $(seq 1 60); do printf "%s" "$1" | sha256sum -c --status 2>/dev/null '
+                "&& exit 0; sleep 0.05; done; exit 1",
+                "check",
+                checks,
+            )
+            self.knowledge_version = checks
 
     async def start(self):
         # Pin a bounded local tmpfs across worker crashes. The holder runs only sleep,
@@ -72,11 +96,17 @@ class Worker:
                 "infinity",
             )
         mounts = []
+        private = self.topology.parent
         for path in (
             self.workspace.root,
             self.workspace.base / "inventory",
             self.workspace.base / "skills",
             self.topology,
+            *(
+                private / name
+                for name in ("evidence", "cognition")
+                if (private / name).is_dir()
+            ),
         ):
             target = "topology" if path == self.topology else path.name
             mounts.extend(
@@ -126,6 +156,7 @@ class Worker:
             try:
                 if self.process is None:
                     await self.start()
+                await self.sync_knowledge()
                 async with asyncio.timeout(timeout_ms / 1000 + 6):
                     self.process.stdin.write(json.dumps(request).encode() + b"\n")
                     await self.process.stdin.drain()

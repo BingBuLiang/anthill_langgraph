@@ -217,6 +217,9 @@ def runtime_hooks(
     if native and allow_model_raw_output and workspace:
         from anthill.host.bash_receipts import bash_windows
 
+        from anthill.host.knowledge_files import KnowledgeFiles
+
+        hooks["knowledge_files"] = KnowledgeFiles(workspace)
         hooks["bash_windows"] = partial(bash_windows, workspace)
         if logical_enabled:
             hooks["capture_topology"] = workspace.capture_topology
