@@ -56,7 +56,8 @@ def assignment(task, role, messages, initial, brief=None):
         # Strip the trailing benchmark task label only, preserving the original Case for GDA.
         symptoms = [re.sub(r"(?i)(?<=\S)\s+root causes?[.?!]?$", ".", s.rstrip()) for s in symptoms]
         goal = (
-            "Build the smallest supported physical topology needed to start diagnosis. "
+            "Select the smallest supported physical scope for the symptoms. "
+            "Reuse existing IDs without rewriting them. "
             "Hand off confirmed IDs immediately once GDA can begin. "
             "Continue only to resolve a specific physical gap blocking handoff. "
             "GDA investigates logical behavior and can request more physical details later."
@@ -247,6 +248,12 @@ class HarnessTools:
             task = assignment(
                 contract, role, messages, self.initial, self.hooks.get("diagnosis_brief")
             )
+            files = self.hooks.get("topology_files")
+            self.overview = {}
+            if self.initial and files and {"bash", "query_topology"} <= self.menu.keys():
+                overview, self.overview = files.initial_scope(tx)
+                if self.overview:
+                    task["physical_scope"] = overview
             knowledge = self.hooks.get("knowledge_files")
             if knowledge and {"bash", "read_evidence"} <= self.menu.keys():
                 knowledge.attach(tx, self.actor)
@@ -262,7 +269,6 @@ class HarnessTools:
                         "Visibility grants no citation or editing rights. "
                         "Check original evidence and seek counterevidence independently."
                     )
-            files = self.hooks.get("topology_files")
             if files and {"bash", "query_topology"} <= self.menu.keys():
                 files.attach(tx, self.actor)
                 task["topology_files"] = (
@@ -342,6 +348,10 @@ class HarnessTools:
             if not self.previous:
                 if self.prompt != messages[-1]["content"][0].get("text"):
                     raise ContractViolation("MESSAGE_NOT_DELIVERED")
+                if self.overview:
+                    tx.record(self.case, kind="topology_archived", entities=self.overview)
+                    for version in self.overview:
+                        written[version.rpartition("@")[0]] = version
             else:
                 for message in reversed(messages):
                     if message["role"] != "user":

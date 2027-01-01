@@ -3,6 +3,7 @@
 from anthill.host.exceptions import BudgetExceeded
 from anthill.host.functional_markdown import functional_markdown
 from anthill.host.logical_updates import annotate, contributions, supplement
+from anthill.host.physical import handoff_overview, restore_physical
 from anthill.host.policy import authorized_stdout
 from anthill.host.shared_files import SharedFiles, observation_paths
 from anthill.topology.derived import format_logical_refs
@@ -151,6 +152,19 @@ class TopologyFiles:
     def attach(self, tx, actor):
         self.refresh(tx)
         self.files.attach(self.workspace.agent(actor).topology)
+
+    def initial_scope(self, tx):
+        case = self.workspace.case_id
+        leads = None
+        if self.workspace.static:
+            try:
+                leads = restore_physical(tx, case, self.view.select(tx, case))
+            except BudgetExceeded:
+                pass
+        overview, pins = handoff_overview(tx, case)
+        if leads:
+            overview["unconfirmed_lldp"] = leads
+        return overview, pins
 
     def ledger_hints(self, mentions, targets):
         """Use only the current published layers. Adjacency is a lead, not a path."""

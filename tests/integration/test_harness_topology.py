@@ -587,3 +587,73 @@ async def test_shared_span_requires_personal_delivery():
                 assert received_content(tx, CASE, actor)("E1")
             assert any(e.get("name") == "update_claim" and e.get("outcome") == "EXECUTED"
                        for e in tx.diagnosis_events(CASE))
+
+
+async def test_scoping_reuses_reciprocal_lldp_without_claiming_raw_delivery(tmp_path):
+    command = "display lldp neighbor brief"
+    captures = {
+        "EXAMPLE": {command: "Local Neighbor Port TTL\r\nGE1 Other GE2 120\r\nGE3 THIRD GE4 99\n"},
+        "OTHER": {command: "GE2 Example GE1 110\n"},
+        "THIRD": {command: "No neighbors\n"},
+        "DENIED": {command: "GE4 EXAMPLE GE3 100\n"},
+    }
+    actions = {
+        SCOPING: [("handoff", dict(receiver=GDA, references=["Example", "OTHER", "e4"]))],
+        GDA: [
+            ("update_hypothesis", dict(hypotheses=[
+                dict(mechanism="Check attachment", fault_targets=["Example"])])),
+            ("request", dict(receiver=HVA, hypothesis="H1", targets=["Example"])),
+        ],
+        HVA: [query(layer="physical")],
+    }
+    store, reads = await run(tmp_path, captures, actions, root=SCOPING)
+    assert not reads
+    with store.transaction() as tx:
+        pool = tx.topology(CASE)
+        assert set(pool.nodes) == {"EXAMPLE", "OTHER", "EXAMPLE:GE1", "EXAMPLE:GE3", "OTHER:GE2"}
+        assert pool.edges["e4"].relation == "peer_of"
+        assert pool.edges["e4"].supports[0].sources == ["E1", "E3"]
+        assert not material_delivered(tx, CASE, "A1")
+        assert not received_content(tx, CASE, "A1")("E1")
+        assert len(tx.instances(CASE)) == 3
+        assert tx.message(CASE, "Q1")["targets"][0].startswith("topology:node:EXAMPLE@")
+        assert len(tx.tasks(CASE)[tx.instances(CASE)["A2"]["task_id"]]) == 3
+    evidence = json.loads((tmp_path / "work/evidence/evidence.json").read_text())["evidence"]
+    assert evidence["E1"]["text"] == "GE1 Other GE2 120\r\n"
+    assert evidence["E1"]["registered_by"] == "Host"
+
+
+async def test_physical_import_rolls_back_if_evidence_budget_is_exhausted(tmp_path, monkeypatch):
+    from anthill.host.exceptions import BudgetExceeded
+
+    def exhausted(tx, case, quotas, *args, **kwargs):
+        assert quotas[BudgetResource.MODEL_RAW_BYTES] > 0
+        raise BudgetExceeded("MODEL_RAW_BYTES")
+
+    monkeypatch.setattr("anthill.host.physical.reserve_tool", exhausted)
+    command = "display lldp neighbor brief"
+    captures = {"EXAMPLE": {command: "GE1 OTHER GE2 120"}, "OTHER": {command: "GE2 EXAMPLE GE1 99"}}
+    store, _ = await run(tmp_path, captures, [query(layer="physical")], root=SCOPING)
+    with store.transaction() as tx:
+        assert not tx.topology(CASE).nodes
+        assert not tx.spans(CASE, limit=-1)
+        assert not any(e["kind"] == "physical_restored" for e in tx.diagnosis_events(CASE))
+
+
+async def test_delivered_mixed_case_device_can_be_targeted_by_inventory_name(tmp_path):
+    actions = {
+        SCOPING: [
+            record_nodes(["task:question"], dict(id="Example", type="device"),
+                         basis="unresolved", note="Check attachment."),
+            ("handoff", dict(receiver=GDA, references=["Example"])),
+        ],
+        GDA: [
+            ("update_hypothesis", dict(hypotheses=[
+                dict(mechanism="Check attachment", fault_targets=["Example"])])),
+            ("request", dict(receiver=HVA, hypothesis="H1", targets=["EXAMPLE"])),
+        ],
+        HVA: [query(layer="physical")],
+    }
+    store, _ = await run(tmp_path, {"EXAMPLE": {VRRP: MASTER}}, actions, root=SCOPING)
+    with store.transaction() as tx:
+        assert tx.message(CASE, "Q1")["targets"][0].startswith("topology:node:Example@")

@@ -138,6 +138,7 @@ class Inform(StrictModel):
 
 class Handoff(StrictModel):
     """Hand off as soon as GDA can start investigating with the supported physical scope.
+    Reuse device and link IDs from physical_scope directly when available.
     Leave optional branches and logical behavior to GDA, who can request more physical details.
     Check excluded references even on success.
     A required handoff may proceed with an empty selection."""

@@ -406,6 +406,25 @@ def _overview_pins(tx, case_id, actor):
     return set((basis or {}).get("handoff_pins", ()))
 
 
+def device_id(name, devices):
+    """Inventory names are uppercase. Never normalize arbitrary topology or Evidence IDs."""
+    if name.isascii() and name.upper() in devices:
+        return name.upper()
+    return name
+
+
+def _device_node(tx, case_id, ref):
+    devices = tx.get(case_id).task.readable_devices
+    device = device_id(ref, devices)
+    if device not in devices:
+        return ref
+    nodes = [n for n in tx.topology(case_id).nodes.values()
+             if not n.retracted and device_id(n.id, devices) == device]
+    if len(nodes) == 1 and nodes[0].type.lower() == "device":
+        return nodes[0].id
+    return ref
+
+
 def bind_topology(tx, case_id, actor, ref, delivered, *, overview=(), field="references"):
     """Select an exact receipt before the caller checks currency and operation permissions."""
     matches = {p for p in (*delivered, *overview) if topology_ref(p) and topology_id(p) == ref}
@@ -439,6 +458,8 @@ def handoff_pins(tx, case_id, actor, target, refs, authorize):
             continue
         try:
             pin = bind_topology(tx, case_id, actor, ref, candidates, overview=overview)
+            if not pin and (name := _device_node(tx, case_id, ref)) != ref:
+                pin = bind_topology(tx, case_id, actor, name, candidates, overview=overview)
         except ReferenceIssue:
             problem = "AMBIGUOUS_REFERENCE"
         else:
@@ -495,7 +516,12 @@ def message_pins(tx, case_id, actor, refs, resolve, *, kind=None, field="referen
                                  guidance="Select the exact current delivered hypothesis version.")
         else:
             try:
-                pin = bind_topology(tx, case_id, actor, ref, delivered) or ref
+                pin = bind_topology(tx, case_id, actor, ref, delivered)
+                if not pin and field == "targets":
+                    name = _device_node(tx, case_id, ref)
+                    if name != ref:
+                        pin = bind_topology(tx, case_id, actor, name, delivered)
+                pin = pin or ref
             except ReferenceIssue as exc:
                 raise ReferenceIssue(
                     "AMBIGUOUS", "REFERENCE", path, ref, guidance=exc.guidance,

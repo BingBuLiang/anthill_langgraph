@@ -166,7 +166,7 @@ def scoping_reminder(tx, case_id, progress):
 
     if not (budget or due(rounds)):
         return None
-    summary = f"Physical topology: {nodes} nodes, {links} links. "
+    summary = f"Physical topology: {nodes} nodes, {links} relations. "
     if rounds:
         summary += f"No physical change in {rounds} rounds. "
     if rounds >= 8 or (limit and used * 2 >= limit and rounds >= 3):
@@ -181,4 +181,4 @@ def scoping_reminder(tx, case_id, progress):
         )
     else:
         instruction = "Hand off now if GDA can begin. Additional details can be requested later."
-    return budget + summary + instruction
+    return budget + summary + "Reuse existing IDs without rewriting them. " + instruction

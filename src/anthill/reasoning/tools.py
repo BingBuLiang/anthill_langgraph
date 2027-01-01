@@ -15,7 +15,7 @@ from anthill.host.history import (
     delivery_receipt,
     material_delivered,
 )
-from anthill.host.policy import bind_topology, require_current_basis
+from anthill.host.policy import bind_topology, device_id, require_current_basis
 from anthill.host.report_authority import current_reports
 from anthill.reasoning.claim_batch import ClaimBatch
 from anthill.reasoning.cognition import stage_cognition
@@ -184,7 +184,7 @@ def _hypothesis_errors(rows, state, producer, allowed, bind_version, bound):
         targets = row.get("fault_targets")
         if isinstance(targets, (list, tuple)):
             for j, target in enumerate(targets):
-                if isinstance(target, str) and target and target not in allowed:
+                if isinstance(target, str) and target and device_id(target, allowed) not in allowed:
                     report(f"{path}.fault_targets[{j}]",
                            f"{target} is outside the fault scope. Remove it."
                            + (" Allowed devices: " + ", ".join(sorted(allowed)) if allowed else ""))
@@ -524,6 +524,10 @@ def commit_cognition(tx, case_id, actor, proposal, *, material, topology_basis):
         return {"status": "FAILED", "errors": errors + proposal.errors}
     if isinstance(proposal, UpdateHypothesis):
         data = proposal.model_dump(mode="json", exclude_unset=True)
+        for item in data["hypotheses"]:
+            if "fault_targets" in item:
+                item["fault_targets"] = [device_id(d, task.allowed_fault_targets)
+                                         for d in item["fault_targets"]]
         if previous is None:
             bound = cache(bound)
             errors = _hypothesis_errors(data["hypotheses"], state, producer,

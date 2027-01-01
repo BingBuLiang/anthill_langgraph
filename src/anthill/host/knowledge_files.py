@@ -17,12 +17,14 @@ from anthill.topology.versions import topology_id, topology_ref, topology_versio
 def evidence_index(tx, workspace):
     case = workspace.case_id
     paths = observation_paths(workspace)
-    authors = {
-        ref: e["actor"]
-        for e in tx.diagnosis_events(case)
-        if e.get("name") == "record_evidence" and e.get("outcome") == "EXECUTED"
-        for ref in (e.get("runtime_facts") or {}).get("created_refs", ())
-    }
+    authors = {}
+    for event in tx.diagnosis_events(case):
+        if event["kind"] == "physical_restored":
+            for ref in event["evidence"]:
+                authors.setdefault(ref, "Host")
+        elif event.get("name") == "record_evidence" and event.get("outcome") == "EXECUTED":
+            for ref in (event.get("runtime_facts") or {}).get("created_refs", ()):
+                authors[ref] = event["actor"]
     entries = {}
     for span in reversed(tx.spans(case, limit=-1)):
         ref = span.span_id
