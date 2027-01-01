@@ -115,8 +115,8 @@ def neighbors(output: CliOutput):
             vpn[0] if vpn else scope,
             str(IPv4Address(ip)),
             port(interface),
-            mac_address(value),
-            "arp",
+            None if value.lower() == "incomplete" else mac_address(value),
+            "incomplete" if value.lower() == "incomplete" else "arp",
             ref,
         )
     total = re.search(r"Total:\s*(\d+)", output.text)
@@ -140,11 +140,20 @@ def learnings(output: CliOutput):
                 )
     elif output.command in FDB_COMMANDS:
         count = 0
+        firewall = False
         for line, ref in output.lines():
+            if line.split() == "MAC Address VLAN ID Left Time(s) Port Type".split():
+                firewall = True
+                continue
             fields = line.removeprefix("*").split()
             if len(fields) < 4:
                 continue
-            if fields[3].lower() in {"static", "dynamic", "learned"}:
+            if firewall and len(fields) == 5 and fields[4].lower() in {"static", "dynamic"}:
+                count += 1
+                if fields[4].lower() == "static":
+                    continue
+                value, vid, _, interface, _ = fields
+            elif fields[3].lower() in {"static", "dynamic", "learned"}:
                 count += 1
                 if fields[3].lower() == "static":
                     continue
