@@ -234,7 +234,8 @@ class BashTool:
     name = "bash"
     description = (
         "Execute Bash in authorized read-only observations. "
-        "Save private files under /workspace/work."
+        "Save private files under /workspace/work. "
+        "For large JSON files, prefer one compact record per line for easy searching with grep."
     )
     input_model = BashInput
     foldable = True
