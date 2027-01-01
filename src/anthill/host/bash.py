@@ -221,7 +221,7 @@ class BashInput(ToolInput):
         min_length=1,
         max_length=1600,
         pattern=r"\S",
-        description="What this investigation should clarify and why it matters.",
+        description="What could this check change in your assessment? For repeat reads, explain what remains unclear.",
     )
     command: str = Field(min_length=1)
     timeout_ms: StrictInt = Field(default=30000, ge=100, le=120000)

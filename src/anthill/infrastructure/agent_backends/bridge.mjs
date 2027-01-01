@@ -24,7 +24,7 @@ export function apply(ctx) {
     const text = response.headers.get('Anthill-Notice')
     if (text) exec.deferContext(createUserMessage({
       content: [{type: 'text', text}],
-      source: {kind: 'anthill-domain', form: 'notice', summary: 'Scoping progress'},
+      source: {kind: 'anthill-domain', form: 'notice', summary: 'Investigation progress'},
     }))
     return response.text()
   }

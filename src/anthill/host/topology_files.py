@@ -152,6 +152,22 @@ class TopologyFiles:
         self.refresh(tx)
         self.files.attach(self.workspace.agent(actor).topology)
 
+    def ledger_hints(self, mentions, targets):
+        """Use only the current published layers. Adjacency is a lead, not a path."""
+        if self.snapshot is None:
+            return set(), set()
+        owners = {
+            row["device"].upper() for row in self.layers["l3"].get("addresses", ())
+            if row["address"] in mentions
+        }
+        focus = mentions | targets | owners
+        neighbors = set()
+        for link in self.layers["l2"].get("lldp", ()):
+            devices = {device.upper() for device, _ in link["ports"]}
+            if devices & focus:
+                neighbors.update(devices)
+        return owners, neighbors
+
     def refresh_index(self, tx):
         case = tx.get(self.workspace.case_id)
         self.workspace.sync(tx)

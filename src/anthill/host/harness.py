@@ -9,6 +9,7 @@ from anthill.context.feedback import STALL_ROUNDS
 from anthill.context.messages import message_view, project_message, system_view
 from anthill.contracts.errors import ContractViolation
 from anthill.evidence.sources import evidence_coordinates
+from anthill.host.budget import BudgetResource
 from anthill.host.cognition_refs import public_refs
 from anthill.host.dispatch import complete_external, dispatch
 from anthill.host.history import (
@@ -23,6 +24,7 @@ from anthill.host.history import (
 from anthill.host.instances import Agent
 from anthill.host.legacy_contract import NO_PROGRESS_LIMIT, lookup_key, recovery_progress
 from anthill.host.scoping import HANDOFF_ATTEMPTS, handoff_offer, scoping_reminder
+from anthill.host.time_budget import DiagnosisPhase
 from anthill.host.tools import action_tools, enabled_actions, hidden_actions
 from anthill.reasoning.graph import load_task_graph
 from anthill.topology.versions import entity_ref, topology_version
@@ -35,7 +37,7 @@ def assignment(task, role, messages, initial, brief=None):
             **(brief or {"question": task.question}),
             assignment=(
                 "Explain the reported symptoms and identify their configuration-level causes. "
-                "Use the handoff as a starting point. "
+                "Use the handoff, logical topology, ledger and existing evidence as needed to identify what the service depends on. "
                 "Once a mechanism is testable, create a hypothesis and request HVA verification. "
                 "Do this before widening the search. "
                 "Meanwhile investigate relevant alternatives, dependencies and masked faults. "
@@ -87,6 +89,42 @@ def _written_rows(tx, case, event):
     return pins or None
 
 
+def ledger_json(entries, symptoms, graph, topology):
+    """Order the private reading view only. Equal priorities retain storage order."""
+    mentions = set()
+    for symptom in symptoms:
+        mentions.update(hint.upper() for hint in symptom.object_hints)
+        mentions.update(re.findall(r"[A-Z0-9_]+(?:[.-][A-Z0-9_]+)*", symptom.description.upper()))
+    targets = {
+        device.upper() for ref in graph.hypothesis_refs
+        for device in graph.hypothesis(ref).fault_targets
+    }
+    owners, dependencies = topology.ledger_hints(mentions, targets) if topology else (set(), set())
+    dependencies.update(
+        row["device"] for row in entries
+        if row.get("scope", {}).keys() >= {"src_ip", "dst_ip"}
+    )
+
+    def priority(row):
+        if row["status"] in {"INVESTIGATED", "IRRELEVANT"}:
+            return 7
+        if row["status"] in {"UNRESOLVED", "INVESTIGATING"}:
+            return 0
+        # Generic collection gaps share their device priority.
+        if row.get("question") and row["feature"] != "TOPOLOGY":
+            return 1
+        for rank, devices in enumerate((targets, mentions, owners, dependencies), start=2):
+            if row["device"] in devices:
+                return rank
+        return 6
+
+    rows = (
+        json.dumps(row, ensure_ascii=False, separators=(",", ":"))
+        for row in sorted(entries, key=priority)
+    )
+    return "[\n" + ",\n".join(rows) + "\n]\n"
+
+
 class HarnessTools:
     """Bind SDK callbacks to an existing active Case. One ordered batch per decision."""
 
@@ -110,8 +148,13 @@ class HarnessTools:
             return
         sync(tx, self.case, self.actor)
         if self.ledger_path:
-            entries = tx.ledger_entries(self.case, row["task_id"])
-            self.ledger_path.write_text(json.dumps(entries, ensure_ascii=False))
+            self.publish_ledger(tx, load_task_graph(tx, self.case, self.actor))
+
+    def publish_ledger(self, tx, graph):
+        entries = tx.ledger_entries(self.case, graph.task_id)
+        symptoms = tx.get(self.case).task.goal.symptoms
+        topology = self.hooks.get("topology_files") if "query_topology" in self.menu else None
+        self.ledger_path.write_text(ledger_json(entries, symptoms, graph, topology))
 
     def prepare(self, role):
         self.role = role
@@ -128,6 +171,7 @@ class HarnessTools:
                 raise ContractViolation("POLICY_DENIED")
             self.events = []
             self.yielded = False
+            self.exploration_rounds = 0
             self.previous = []
             for seq, e in tx.pending(self.case, self.actor):
                 if "message_id" not in e:
@@ -169,6 +213,7 @@ class HarnessTools:
                 and auth(tx, self.case, self.actor, "menu", f["name"])
             }
             self.ledger_path = None
+            self.sync_ledger(tx)
             if ("workspace" in self.hooks and {"update_ledger", "bash"} <= self.menu.keys()
                     and self.actor == tx.execution(self.case)[0]):
                 folder = self.hooks["workspace"].agent(self.actor).topology
@@ -179,7 +224,6 @@ class HarnessTools:
                 alias = folder / "ledger.json"
                 if not alias.is_symlink():
                     alias.symlink_to("../ledger/ledger.json")
-            self.sync_ledger(tx)
             graph = load_task_graph(tx, self.case, self.actor)
             aliases = {v: k for k, v in graph.communication_ids().items()} if graph else {}
             messages = []
@@ -234,6 +278,7 @@ class HarnessTools:
                         "Never expand a delegation to maintain topology."
                     )
             if self.ledger_path:
+                self.publish_ledger(tx, graph)
                 task["business_view"] = "Optional private notes in /workspace/work/business.md."
                 task["diagnostic_ledger"] = "/workspace/ledger/ledger.json"
             if contract.excluded_fault_targets:
@@ -432,6 +477,7 @@ class HarnessTools:
             new_refs = {(self.actor, "ref", pin) for pin in refs} - self.seen
             self.seen.update(new_refs)
             self.progressed = bool(selected or new_refs)
+            self.diagnosis_advanced = False
         turn = self.turn
         receipt = None
         with self.store.transaction() as tx:
@@ -528,6 +574,8 @@ class HarnessTools:
                 "RECORDED",
             ):
                 graph = load_task_graph(tx, self.case, self.actor)
+                if name == "update_hypothesis" and self.ledger_path:
+                    self.publish_ledger(tx, graph)
                 field = "hypotheses" if name == "update_hypothesis" else "claims"
                 ref = feedback[field][0]
                 short, version = (ref if isinstance(ref, str) else ref["ref"]).split("@")
@@ -551,6 +599,8 @@ class HarnessTools:
                 or name == "finish_diagnosis"
                 and event["outcome"] == "ACCEPTED"
             )
+            if self.role == GENERAL:
+                self.diagnosis_feedback(tx, event, last)
 
         correction = {}
         if self.initial and not self.yielded:
@@ -559,6 +609,8 @@ class HarnessTools:
                     correction = self.scoping_feedback(tx, turn)
         else:
             correction = self.progress_feedback(name, args, event, last)
+            if correction:
+                self.reminder = None
 
         if event["outcome"] == "REJECTED" and not feedback:
             feedback = {
@@ -577,6 +629,39 @@ class HarnessTools:
         output = {**output, **correction}
         self.previous.append((call_id, name, output, receipt, denied))
         return output
+
+    def diagnosis_feedback(self, tx, event, last):
+        # A new observation can resolve an execution stall without advancing a hypothesis.
+        if event["name"] in {"update_hypothesis", "request", "save_diagnosis"}:
+            self.diagnosis_advanced |= recovery_progress(event)
+        if not last:
+            return
+        if self.diagnosis_advanced or self.yielded:
+            self.exploration_rounds = 0
+            return
+        self.exploration_rounds += 1
+        rounds = self.exploration_rounds
+        # Review early, then space out subsequent notices without restricting tools.
+        if rounds != 8 and rounds % 16 != 0:
+            return
+        if tx.execution(self.case)[1].get("phase") == DiagnosisPhase.FINALIZING:
+            return
+        if any(caller == self.actor for caller, _ in tx.relations(self.case).values()):
+            return
+        _, ledger = tx.budget(self.case)
+        limit = ledger.limits.get(BudgetResource.LLM_CALL)
+        used = ledger.used.get(BudgetResource.LLM_CALL, 0)
+        budget = f"Case calls used: {used}/{limit}. " if limit is not None else ""
+        focus = (
+            "Weigh the evidence for and against each explanation before widening the search."
+            if rounds == 8
+            else "Check whether earlier results already answer the question. Reserve calls for verification and closure."
+        )
+        self.reminder = (
+            f"{budget}Review findings after {rounds} rounds of exploration. {focus} "
+            "If a mechanism is testable, create or revise the hypothesis and request independent verification. "
+            "Otherwise identify the key uncertainty and how the next check could change your assessment."
+        )
 
     def progress_feedback(self, name, args, event, last):
         key = lookup_key({"function": {"name": name, "arguments": json.dumps(args)}}, event)

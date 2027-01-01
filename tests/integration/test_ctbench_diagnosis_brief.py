@@ -72,6 +72,10 @@ def test_unknown_or_ambiguous_template_keeps_every_line():
 def test_gda_prioritizes_delegation_without_prescribing_a_case():
     config = WorkspaceConfig(workspace_enabled=True, bash_enabled=True)
     system = AgentRoleRegistry.from_package(workspace=config).get(GENERAL).instructions
+    assert "按需结合逻辑拓扑、诊断账本和已有证据" in system
+    assert "无需遍历全部材料" in system
+    task = assignment(SimpleNamespace(question="Service unavailable"), GENERAL, [], False)
+    assert "logical topology, ledger and existing evidence as needed" in task["assignment"]
     assert "优先调用 `update_hypothesis`" in system
     assert "委托 HVA，再推进其他相关调查" in system
     assert "均不产生逐项排查义务" in system

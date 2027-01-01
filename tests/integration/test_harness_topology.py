@@ -153,7 +153,26 @@ async def test_workspace_topology(tmp_path, mode):
         assert len(lookups) == 2
         assert all("ambiguous_owner" in r["context"] for r in lookups)
         assert all(len(r["observation_refs"]) == 3 for r in lookups)
-        assert json.loads((tmp_path / "work/A1/topology/ledger.json").read_text()) == rows
+        text = (tmp_path / "work/A1/topology/ledger.json").read_text()
+        expected = [lookups[0], question, lookups[1]]
+        expected += [row for row in rows if row not in expected]
+        assert json.loads(text) == expected
+        assert [json.loads(line.removesuffix(",")) for line in text.splitlines()[1:-1]] == expected
+
+
+async def test_ledger_reorders_after_hypothesis_without_changing_storage(tmp_path):
+    captures = {d: {"display version": "version\n"} for d in ("EXAMPLE", "OTHER")}
+    actions = [
+        ("update_ledger", dict(updates=[dict(device=d, status="PENDING") for d in captures])),
+        ("update_hypothesis", dict(hypotheses=[
+            dict(mechanism="A route on OTHER may discard replies.", fault_targets=["OTHER"])
+        ])),
+    ]
+    store, _ = await run(tmp_path, captures, actions)
+    with store.transaction(write=False) as tx:
+        rows = tx.ledger_entries(CASE, "T0")
+    assert [row["device"] for row in rows] == ["EXAMPLE", "OTHER"]
+    assert json.loads((tmp_path / "work/A1/ledger/ledger.json").read_text()) == rows[::-1]
 
 
 async def test_live_refresh(tmp_path, monkeypatch):
