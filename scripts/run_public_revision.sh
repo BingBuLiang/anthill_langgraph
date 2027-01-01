@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # public_revision 公开 RCA 批量/单题测试入口（WSL / Linux）。
 #
-# 每题流程：准备运行视图 → 自动起 replay server → 真实 Agent 诊断（开启 --archive-sdk）
+# 每题流程：准备运行视图 → 自动起 replay server → DSH + Workspace 诊断（付费）
 # → 追加一行到 results.csv → 自动进入下一题。所有产物按会话目录归档。
 set -uo pipefail
 
@@ -18,13 +18,13 @@ usage() {
   5          单题，第 5 题
   1-20       范围，第 1~20 题（按顺序逐题跑）
   all        全部公开 RCA 题（共 99 题）
-  random     随机抽取 20 题：单根因 8 题、多根因 12 题
+  random     随机抽取 20 题：单根因和多根因各 10 题
   random=N   随机抽取 N 题；偶数平分，奇数时多根因多 1 题
   1,3,5-7    逗号混写（可选）
 
 每题流程:
   .venv/bin/python scripts/run_public_revision.py --question N --serve --run-dir <run-dir>
-  · 开启 CTBENCH_ARCHIVE_SDK=1（= --archive-sdk，记录 SDK 请求/响应全文到 <run-dir>/sdk/）
+  · 使用 --runtime dsh（付费），每题独立保存 workspace/、sessions/、sdk/ 和 dsh.jsonl
   · 运行目录命名为 YYYYMMDD-HHmmss-Q<N>（同 ctbench 命名），不同题目各自独立文件夹
   · 结束后追加一行到 results.csv：题目编号,诊断结果,开始时间,结束时间,case_id,agent_trajectory
   · 诊断结果取 rendered_answer；多个根因换行时用 " | " 连接为一行
@@ -40,7 +40,8 @@ usage() {
 可选环境变量:
   QUESTION_TIMEOUT    每题超时秒数（默认 900；0 表示不限制）
   SESSION_DIR         指定会话输出目录（已有目录可继续追加 CSV，方便断点续跑）
-  CTBENCH_ARCHIVE_SDK 1/0，是否记录 SDK 轨迹（默认 1）
+  ANTHILL_BASE        包含 public_revision 的目录
+  ANTHILL_DOTENV      指定诊断配置文件
   SERVER              replay server 地址（默认 http://127.0.0.1:8030）
 
 示例:
@@ -48,7 +49,7 @@ usage() {
   bash scripts/run_public_revision.sh 7               # 仅第 7 题
   bash scripts/run_public_revision.sh 1-10            # 第 1~10 题
   bash scripts/run_public_revision.sh all             # 全部 99 题
-  bash scripts/run_public_revision.sh random          # 随机抽取单根因 8 题 + 多根因 12 题
+  bash scripts/run_public_revision.sh random          # 随机抽取单根因和多根因各 10 题
   bash scripts/run_public_revision.sh random=21       # 随机抽取 21 题：单根因 10 题、多根因 11 题
 
 看进度:
@@ -70,7 +71,9 @@ rca_numbers() {
   "$PY" - <<'PY'
 import json
 
-with open("public_revision/public/index.json", encoding="utf-8") as f:
+from scripts.run_public_revision import INDEX
+
+with INDEX.open(encoding="utf-8") as f:
     data = json.load(f)
 nums = sorted(q["question_number"] for q in data["questions"] if q["task_type"] == "RCA")
 print(" ".join(str(n) for n in nums))
@@ -82,7 +85,7 @@ random_rca_numbers() {
 import json
 import random
 import sys
-from pathlib import Path
+from scripts.run_public_revision import PUBLIC
 
 requested = int(sys.argv[1])
 if requested < 1:
@@ -90,7 +93,7 @@ if requested < 1:
 
 single_count = requested // 2
 multiple_count = requested - single_count
-base = Path("public_revision/public")
+base = PUBLIC
 index = json.loads((base / "index.json").read_text(encoding="utf-8"))
 single_root_cause = []
 multiple_root_causes = []
@@ -184,7 +187,9 @@ import json
 import sys
 
 numbers = [int(x) for x in sys.argv[1:]]
-with open("public_revision/public/index.json", encoding="utf-8") as f:
+from scripts.run_public_revision import INDEX
+
+with INDEX.open(encoding="utf-8") as f:
     data = json.load(f)
 valid = {q["question_number"] for q in data["questions"] if q["task_type"] == "RCA"}
 bad = [n for n in numbers if n not in valid]
@@ -259,36 +264,38 @@ raise SystemExit(0 if ok else 3)
 PY
 }
 
-cleanup_view() {
-  local n="$1"
-  local view="$ROOT/.anthill/public_run/$n"
-  if [[ -L "$view" ]]; then
-    echo "警告: $view 是符号链接/联接，跳过删除" >&2
-  elif [[ -d "$view" ]]; then
-    rm -rf -- "$view"
+# macOS 自带 Bash 没有 GNU timeout。独立进程组只覆盖本题及其子进程。
+run_question() {
+  if [[ "$QUESTION_TIMEOUT" == 0 ]]; then
+    "$@"
+    return $?
   fi
-  rm -f -- "$ROOT/.anthill/public_run/q$n.json"
-}
+  "$PY" - "$QUESTION_TIMEOUT" "$@" <<'PY'
+import os
+import signal
+import subprocess
+import sys
 
-purge_old_views() {
-  local base="$ROOT/.anthill/public_run"
-  [[ -d "$base" ]] || return 0
-  local d name
-  for d in "$base"/*/; do
-    [[ -d "$d" ]] || continue
-    name="$(basename "$d")"
-    [[ "$name" =~ ^[0-9]+$ ]] || continue
-    if [[ -L "${d%/}" ]]; then
-      echo "警告: ${d%/} 是符号链接/联接，跳过删除" >&2
-      continue
-    fi
-    rm -rf -- "${d%/}"
-  done
-  rm -f -- "$base"/q[0-9]*.json
+proc = subprocess.Popen(sys.argv[2:], start_new_session=True)
+try:
+    status = proc.wait(timeout=int(sys.argv[1]))
+except (subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
+    status = 124 if isinstance(exc, subprocess.TimeoutExpired) else 130
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    proc.wait()
+sys.exit(status if status >= 0 else 128 - status)
+PY
 }
 
 main() {
-  local selector="${1:-1}"
+  local selector="${1:-1}" mode="${2:-local}"
   case "$selector" in
     -h | --help)
       usage
@@ -298,13 +305,15 @@ main() {
 
   if ! command -v "$PY" >/dev/null 2>&1; then
     echo "找不到可执行的解释器: $PY" >&2
-    echo "请在 WSL 中先用 Python >= 3.13 创建 .venv 并安装依赖。" >&2
+    echo "请先执行 bash scripts/setup_env.sh。" >&2
     return 1
   fi
 
   local runs_dir="$PWD/.anthill_runs"
   cd "$ROOT" || return 1
 
+  umask 077
+  export PYTHONPATH="$ROOT/src:$ROOT${PYTHONPATH:+:$PYTHONPATH}"
   local selected
   if ! selected="$(parse_selection "$selector")"; then
     return 2
@@ -327,20 +336,41 @@ main() {
     echo "QUESTION_TIMEOUT 必须是非负整数秒: $QUESTION_TIMEOUT" >&2
     return 2
   fi
-  local use_timeout=0
-  if ((QUESTION_TIMEOUT > 0)); then
-    if command -v timeout >/dev/null 2>&1; then
-      use_timeout=1
-    else
-      echo "警告: 找不到 timeout 命令，每题超时限制不生效" >&2
-    fi
+  local custom_dsh="${DSH_BIN:-}"
+  if [[ -f .workspace/activate ]]; then
+    source .workspace/activate || return 1
+    if [[ -n "$custom_dsh" ]]; then export DSH_BIN="$custom_dsh"; fi
   fi
+  "$PY" - "$mode" "${SERVER:-http://127.0.0.1:8030}" <<'PY' || return 1
+import os
+import shutil
+import sys
+from pathlib import Path
 
-  CTBENCH_ARCHIVE_SDK="${CTBENCH_ARCHIVE_SDK:-1}"
-  export CTBENCH_ARCHIVE_SDK
+from scripts.run_public_revision import DOTENV, health_ok
+from anthill.entrypoints.pipeline import diagnosis_enabled, load_pipeline_config
+
+mode, server = sys.argv[1:]
+if mode == "external" and not health_ok(server):
+    sys.exit(f"{server} 未就绪，请先运行 bash scripts/run_public_revision_mac.sh --serve")
+if mode == "local" and health_ok(server):
+    sys.exit(f"{server} 已有回放服务，请用 SERVER 指定空闲端口")
+config = load_pipeline_config(Path(os.environ.get("ANTHILL_DOTENV") or DOTENV))
+if not diagnosis_enabled(config):
+    sys.exit("ANTHILL_DIAGNOSE 已关闭，未启动诊断")
+if not config.get("OPENAI_API_KEY") or (config.get("OPENAI_BASE_URL") or "").rstrip("/") != "https://api.deepseek.com":
+    sys.exit("请配置 OPENAI_API_KEY 和 OPENAI_BASE_URL=https://api.deepseek.com")
+if not shutil.which(config.get("DSH_BIN") or "") or not shutil.which("node"):
+    sys.exit("找不到 DSH_BIN 或 Node，请先执行 bash scripts/setup_env.sh")
+PY
+  docker image inspect anthill-bash-worker >/dev/null || {
+    echo "请启动 Docker 并确保已通过 scripts/setup_env.sh 构建 anthill-bash-worker" >&2
+    return 1
+  }
 
   SESSION_DIR="${SESSION_DIR:-$runs_dir/session-$(date +%Y%m%d-%H%M%S)}"
   mkdir -p "$SESSION_DIR" || return 1
+  SESSION_DIR="$(cd "$SESSION_DIR" && pwd)" || return 1
   SESSION_LOG="$SESSION_DIR/session.log"
   CSV_FILE="$SESSION_DIR/results.csv"
 
@@ -376,13 +406,11 @@ else:
             csv.writer(f).writerows(rows)
 PY
 
-  purge_old_views
-
   log "会话目录: $SESSION_DIR"
   log "题目列表(${#numbers[@]} 题): ${numbers[*]}"
   log "结果 CSV: $CSV_FILE"
-  log "SDK 轨迹归档: CTBENCH_ARCHIVE_SDK=$CTBENCH_ARCHIVE_SDK"
-  if ((use_timeout)); then
+  log "DSH + Workspace（付费），每题保存 SDK 记录，服务模式: $mode"
+  if [[ "$QUESTION_TIMEOUT" != 0 ]]; then
     log "每题超时: ${QUESTION_TIMEOUT}s"
   fi
 
@@ -403,15 +431,17 @@ PY
 
     log "[$idx/$total] 开始 第 $n 题 -> $run_dir"
 
-    cmd=("$PY" -u scripts/run_public_revision.py --question "$n" --serve --run-dir "$run_dir")
+    # 单题独立视图，避免并行批次清理彼此的回显。
+    ANTHILL_PUBLIC_VIEW="$(mktemp -d "$SESSION_DIR/.view-XXXXXX")" || return 1
+    export ANTHILL_PUBLIC_VIEW
+    cmd=("$PY" -u scripts/run_public_revision.py --question "$n" --run-dir "$run_dir")
+    if [[ "$mode" != external ]]; then
+      cmd+=(--serve)
+    fi
     if [[ -n "${SERVER:-}" ]]; then
       cmd+=(--server "$SERVER")
     fi
-    if ((use_timeout)); then
-      cmd=(timeout --kill-after=10s "${QUESTION_TIMEOUT}s" "${cmd[@]}")
-    fi
-
-    "${cmd[@]}" 2>&1 | tee "$qlog"
+    run_question "${cmd[@]}" 2>&1 | tee "$qlog"
     status=${PIPESTATUS[0]}
     end_time="$(date '+%Y-%m-%d %H:%M:%S')"
     duration=$(($(date +%s) - start_epoch))
@@ -426,12 +456,8 @@ PY
     fi
     [[ -n "$summary" ]] || summary="结果提取失败（见上方输出）"
 
-    cleanup_view "$n"
-
-    if ((status == 124 || status == 137)); then
-      # 超时后兜底：清理可能残留的 replay server，避免下一题端口冲突
-      pkill -f "scripts/run_ctbench_server.py" 2>/dev/null || true
-    fi
+    rm -rf -- "$ANTHILL_PUBLIC_VIEW"
+    if ((status == 130)); then return 130; fi
 
     log "[$idx/$total] 结束 第 $n 题: exit=$status 用时=${duration}s $summary"
   done

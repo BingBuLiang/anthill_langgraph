@@ -1,4 +1,4 @@
-"""通过 Anthill 运行一道 public_revision 公开 RCA 题。
+"""通过 Anthill DSH + Workspace 运行一道 public_revision 公开 RCA 题。
 
 public_revision 存在两套题号，现有流水线并未对齐：
 
@@ -11,7 +11,7 @@ public_revision 存在两套题号，现有流水线并未对齐：
 
 不修改任何生产代码，也不修改 public_revision 原始数据。
 
-用法（需使用已安装 anthill 及其依赖的 Python >=3.13）：
+用法（先 source .workspace/activate，真实诊断会调用付费模型）：
 
   # 一条命令：准备运行视图、启动 replay server、执行诊断
   python scripts/run_public_revision.py --question 1 --serve
@@ -32,6 +32,7 @@ public_revision 存在两套题号，现有流水线并未对齐：
 """
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -41,9 +42,13 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-INDEX = ROOT / "public_revision" / "public" / "index.json"
-PUBLIC = ROOT / "public_revision" / "public"
-VIEW = ROOT / ".anthill" / "public_run"
+BASE = Path(os.environ.get("ANTHILL_BASE") or ROOT).resolve()
+if not os.environ.get("ANTHILL_BASE") and not (BASE / "public_revision").exists():
+    BASE = ROOT.parent / "anthill_delivery_contract"
+PUBLIC = BASE / "public_revision" / "public"
+INDEX = PUBLIC / "index.json"
+DOTENV = ROOT / ".env" if (ROOT / ".env").is_file() else BASE / ".env"
+VIEW = Path(os.environ.get("ANTHILL_PUBLIC_VIEW") or ROOT / ".anthill" / "public_run")
 TASK_TYPE = "RCA"  # 本适配脚本仅支持 RCA（题面在 question.text）。
 
 
@@ -124,11 +129,13 @@ def start_server(server: str, timeout: int):
     endpoint = urlsplit(server if "://" in server else "http://" + server)
     host = endpoint.hostname or "127.0.0.1"
     port = endpoint.port or 8030
+    if health_ok(server):
+        raise RuntimeError(f"{server} 已有回放服务，请更换端口或去掉 --serve")
     # 只服务已准备好的运行视图（当前一个或几个题号），而非整个 RCA 数据集：
     # 预加载全部 126030 个回显文件需要数分钟。
     command = [
         sys.executable, str(ROOT / "scripts" / "run_ctbench_server.py"),
-        "--source", str(ROOT / "public_revision" / "server_clean_c.py"),
+        "--source", str(PUBLIC.parent / "server_clean_c.py"),
         "--data-root", str(VIEW),
         "--host", host, "--port", str(port),
     ]
@@ -150,11 +157,12 @@ def start_server(server: str, timeout: int):
 
 
 def build_ctbench_argv(question_json: Path, args: argparse.Namespace) -> list[str]:
-    argv = [str(question_json), "--server", args.server]
+    argv = [str(question_json), "--question", str(args.question), "--server", args.server,
+            "--runtime", "dsh", "--dotenv", str(args.dotenv)]
     if args.run_dir is not None:
         argv += ["--run-dir", str(args.run_dir)]
     if args.probe:
-        argv += ["--probe", *args.probe]
+        argv += ["--no-topology-show", "--probe", *args.probe]
     return argv
 
 
@@ -171,8 +179,10 @@ def main(argv: list[str] | None = None) -> int:
                         help="仅生成运行视图后退出（不启服务、不调模型）")
     parser.add_argument("--probe", nargs=2, metavar=("DEVICE", "COMMAND"),
                         help="执行离线回显检查，而不是模型诊断")
+    parser.add_argument("--dotenv", type=Path, default=os.environ.get("ANTHILL_DOTENV") or DOTENV)
     parser.add_argument("--run-dir", type=Path)
     args = parser.parse_args(argv)
+    os.umask(0o077)
     if args.question < 1:
         parser.error("--question 必须为正整数")
 
@@ -192,6 +202,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
 
             sys.path.insert(0, str(ROOT / "scripts"))
+            sys.path.insert(0, str(ROOT / "src"))
             from run_ctbench import main as ctbench_main  # 需要 anthill 及相关依赖
 
             return ctbench_main(build_ctbench_argv(question_json, args))
