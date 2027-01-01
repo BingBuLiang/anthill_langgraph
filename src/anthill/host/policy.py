@@ -17,7 +17,9 @@ from anthill.evidence.observations import (
     RawOutputRef,
 )
 from anthill.evidence.raw_outputs import RawOutputError
-from anthill.host.history import GENERAL, SCOPING, material_delivered, recipient_message, source_revision
+from anthill.host.history import (
+    GENERAL, SCOPING, delivered_requests, material_delivered, recipient_message, source_revision,
+)
 from anthill.host.instances import ROOT_TASK
 from anthill.network.cli_policy import configuration_scope
 from anthill.network.errors import UnsupportedRead
@@ -346,9 +348,18 @@ def owns_diagnostic_task(tx, case_id, actor):
 
 def authorize(
     tx, case_id, actor, op, target, *, read_access, registered, allow_model_raw_output,
-    store, command_catalog, read_gateway, material, resolve,
+    store, command_catalog, read_gateway, material, resolve, logical_updates=False,
 ):
     if op in {"menu", "dispatch"}:
+        if target == "update_logical_topology":
+            if not logical_updates:
+                return False
+            if owns_diagnostic_task(tx, case_id, actor):
+                return True
+            request = tx.active_request(case_id, actor)
+            row = tx.instances(case_id).get(actor)
+            return bool(request and row and row["hypothesis_id"] and row["status"] != "DONE"
+                        and (op == "menu" or request in delivered_requests(tx, case_id, actor)))
         if target == "update_ledger":
             return owns_diagnostic_task(tx, case_id, actor)
         if target == "read_cli":

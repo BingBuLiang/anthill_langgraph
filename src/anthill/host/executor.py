@@ -14,6 +14,7 @@ from anthill.evidence.tools import (
     WorkspaceEvidenceTool, RecordEvidenceTool, ReadEvidenceTool, SearchEvidenceTool,
 )
 from anthill.host import policy
+from anthill.host.logical_updates import UpdateLogicalTopologyTool
 from anthill.host.budget import BudgetResource, charge
 from anthill.host.topology_collection import TopologyCollector
 from anthill.host.topology_view import TopologyView, sync_topology_ledger
@@ -73,6 +74,12 @@ def runtime_hooks(
         and (command_catalog or native)
     )
     view = TopologyView()
+    files = None
+    if native and logical_enabled and workspace:
+        from anthill.host.topology_files import TopologyFiles
+
+        files = TopologyFiles(workspace, view)
+    authorize = partial(authorize, logical_updates=files is not None)
     collect = (TopologyCollector(store, read_gateway, read_seconds)
                if logical_enabled and topology_mode == "adaptive" else None)
 
@@ -153,12 +160,20 @@ def runtime_hooks(
                 return TraceFeedback(status="FAILED", message="当前任务无逻辑快照访问权限，请查物理拓扑。")
             charge(tx, case_id, BudgetResource.EVIDENCE_ACCESS)
             selection = view.select(tx, case_id)
+            problem = None
             if not selection.outputs:
-                return TraceFeedback(status="FAILED", message="暂无完整静态回显，请核对设备和采集状态。")
-            try:
-                page = selection.page(request)
-            except ValueError:
-                return TraceFeedback(status="FAILED", message="当前回显冲突或无法解析，请回查原始观测。")
+                problem = "暂无完整静态回显，请核对设备和采集状态。"
+            else:
+                try:
+                    page = selection.page(request)
+                except ValueError:
+                    problem = "当前回显冲突或无法解析，请回查原始观测。"
+            if problem:
+                page = dict(rows=[], snapshot=selection.version, scope=problem, truncated=False)
+            if files and hasattr(request, "layer"):
+                files.extend_page(tx, request, page)
+            if problem and not page.get("agent_relations"):
+                return TraceFeedback(status="FAILED", message=problem)
             return TraceFeedback(status="CANDIDATES", derived=page), {
                 "logical_version": selection.version,
                 "logical_request": tx.active_request(case_id, self.actor),
@@ -187,6 +202,8 @@ def runtime_hooks(
         _tool("list_commands", ListCommands, partial(commands, catalog=catalog), foldable=True),
         register_feedback_tool(QueryTopologyTool(), query_context),
         register_feedback_tool(LedgerTool(), ledger_context),
+        register_feedback_tool(UpdateLogicalTopologyTool(files),
+                               lambda tx, case_id, actor: (tx, case_id, actor)),
         register_feedback_tool(FinishDiagnosisTool(), lambda tx, case_id, actor: None),
         register_feedback_tool(UpdateHypothesisTool(), hypothesis_context),
         register_feedback_tool(UpdateClaimTool(), hypothesis_context),
@@ -216,12 +233,12 @@ def runtime_hooks(
     }
     if native and allow_model_raw_output and workspace:
         from anthill.host.bash_receipts import bash_windows
-
         from anthill.host.knowledge_files import KnowledgeFiles
 
         hooks["knowledge_files"] = KnowledgeFiles(workspace)
         hooks["bash_windows"] = partial(bash_windows, workspace)
         if logical_enabled:
+            hooks["topology_files"] = files
             hooks["capture_topology"] = workspace.capture_topology
             hooks["expand_topology"] = view.expand
             hooks["workspace"] = workspace

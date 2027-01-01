@@ -104,7 +104,7 @@ class Worker:
             self.topology,
             *(
                 private / name
-                for name in ("evidence", "cognition")
+                for name in ("ledger", "evidence", "cognition")
                 if (private / name).is_dir()
             ),
         ):

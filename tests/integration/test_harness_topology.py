@@ -45,6 +45,15 @@ class Offline(HarnessBackend):
         task = json.loads(prompt)
         assert "/workspace/evidence/evidence.json" in task["evidence_index"]
         assert ("cognition_files" in task) == (tools.role != SCOPING)
+        if "topology_files" in tools.hooks:
+            assert "functional.md" in task["topology_files"]
+            assert ("update_logical_topology" in tools.menu) == (tools.role in {GDA, HVA})
+            assert ("record_topology" in tools.menu) == (tools.role == SCOPING)
+            assert ("correct_topology" in tools.menu) == (tools.role == SCOPING)
+            if tools.role == GDA:
+                assert task["diagnostic_ledger"] == "/workspace/ledger/ledger.json"
+        else:
+            assert "update_logical_topology" not in tools.menu
         for i, (name, args) in enumerate(actions):
             if callable(args):
                 args = args()
@@ -113,10 +122,17 @@ async def test_workspace_topology(tmp_path, mode):
         assert tx.budget(CASE)[1].used.get(BudgetResource.NETWORK_READ, 0) == 0
         assert not tx.topology(CASE).nodes
         view = TopologyView().select(tx, CASE)
+        folder = tmp_path / "work/topology"
         if mode == "disabled":
+            assert not folder.exists()
             assert not view.outputs
             return
         assert {o.device for o in view.outputs} == {"EXAMPLE", "OTHER", "OUTSIDE"}
+        assert all("DENIED" not in f.read_text() for f in folder.iterdir())
+        assert json.loads((folder / "l2.json").read_text())["vlans"] == {"20": []}
+        l3 = json.loads((folder / "l3.json").read_text())
+        assert len(l3["routes"]) == 3
+        assert len(l3["vrrp_lookups"]["192.0.2.1"]) == 3
         assert view.gaps == 1
         assert len(view.outputs) == 6
         events = tx.diagnosis_events(CASE)
@@ -162,6 +178,19 @@ async def test_live_refresh(tmp_path, monkeypatch):
         assert len(pages) == 2 and pages[0]["snapshot"] != pages[1]["snapshot"]
         assert [p["captures"] for p in pages] == [1, 1]
         assert [p["rows"][0]["state"] for p in pages] == ["Master", "Backup"]
+        folder = tmp_path / "work/topology"
+        index = json.loads((folder / "observation_index.json").read_text())
+        assert index["observations"]["O1"]["path"] is None
+        path = index["observations"]["O2"]["path"]
+        assert "Backup" in (tmp_path / "work/observations" / path).read_text()
+        for name in ("functional", "l2", "l3"):
+            data = json.loads((folder / f"{name}.json").read_text())
+            assert data["snapshot"] == pages[1]["snapshot"]
+        markdown = (folder / "functional.md").read_text()
+        warning = markdown.split("## VRRP")[0]
+        assert "解析范围有限" in warning and "也可能遗漏" in warning
+        assert "不能证明" in warning and "核对原始配置和运行回显" in warning
+        assert "Backup" in markdown and "Master" not in markdown and "O2:1-3" in markdown
         assert len(tx.observations(CASE)) == 2
         assert TopologyView().select(tx, CASE).outputs[0].observation_id == "O2"
         raw = tx.observation(CASE, "O2").outputs[0]
@@ -221,6 +250,178 @@ async def test_case_files_shared_across_handoff_and_verification(tmp_path):
     assert not graph["pending"]
     with store.transaction() as tx:
         assert "E1" not in material_delivered(tx, CASE, "A3")
+    shared = tmp_path / "work/topology"
+    assert {p.name for p in shared.iterdir()} == {
+        "physical.json",
+        "l2.json",
+        "l3.json",
+        "functional.json",
+        "functional.md",
+        "observation_index.json",
+    }
+    assert json.loads((shared / "physical.json").read_text())["nodes"][0]["id"] == "EXAMPLE"
+    index = json.loads((shared / "observation_index.json").read_text())["observations"]
+    assert {row["path"] for row in index.values()} == {
+        "EXAMPLE/display_version.txt",
+        "EXAMPLE/display_vrrp_verbose.txt",
+    }
+    for actor in ("A1", "A2", "A3"):
+        folder = tmp_path / "work" / actor / "topology"
+        private = folder.parent / "ledger/ledger.json"
+        assert private.exists() == (actor == "A2")
+        assert (folder / "ledger.json").exists() == (actor == "A2")
+        if actor == "A2":
+            assert (folder / "ledger.json").samefile(private)
+        for file in shared.iterdir():
+            assert (folder / file.name).samefile(file)
+            assert not file.stat().st_mode & 0o222
+
+
+async def test_logical_batch_and_delegation(tmp_path):
+    relation = dict(
+        action="add",
+        layer="functional",
+        source="EXAMPLE:Vlanif20",
+        relation="virtual_ip",
+        target="192.0.2.1",
+        basis="observed",
+        evidence_refs=["E1"],
+    )
+    tool = "update_logical_topology"
+    evidence = ("read_evidence", dict(evidence_id="E1"))
+    actions = {
+        GDA: [
+            (
+                "record_evidence",
+                dict(path="EXAMPLE/display_vrrp_verbose.txt", line_ranges=[[1, 3]]),
+            ),
+            evidence,
+            (
+                tool,
+                dict(
+                    updates=[
+                        relation,
+                        relation,
+                        dict(relation, basis="unresolved", source="DENIED", evidence_refs=["E77"]),
+                        dict(relation, action="revise", id="LT1", note="Check master"),
+                        dict(relation, layer="l2", vlan=20),
+                        dict(action="retract", id="LT3"),
+                    ]
+                ),
+            ),
+            (
+                "update_hypothesis",
+                dict(
+                    hypotheses=[
+                        dict(mechanism="An interface fault may break reachability.", sources=["E1"])
+                    ]
+                ),
+            ),
+            ("request", dict(receiver=HVA, hypothesis="H1")),
+        ],
+        HVA: [
+            evidence,
+            (
+                tool,
+                dict(
+                    updates=[
+                        dict(action="retract", id="LT2"),
+                        dict(
+                            action="challenge",
+                            id="LT2",
+                            note="Check peer | state",
+                            evidence_refs=["E1"],
+                        ),
+                        dict(relation, basis="inferred", relation="depends_on"),
+                    ]
+                ),
+            ),
+            query(layer="functional"),
+        ],
+    }
+    store, _ = await run(tmp_path, {"EXAMPLE": {VRRP: MASTER}}, actions)
+    with store.transaction() as tx:
+        events = tx.diagnosis_events(CASE)
+        gda, hva = [e["feedback"] for e in events if e.get("name") == tool]
+        assert gda["status"] == hva["status"] == "PARTIAL"
+        assert gda["results"][1]["status"] == "UNCHANGED"
+        assert {e["path"] for e in gda["errors"]} == {
+            "updates[2].basis",
+            "updates[2].source",
+            "updates[2].evidence_refs[0]",
+        }
+        assert hva["errors"][0]["path"] == "updates[0].id"
+        journal = [e for e in events if e["kind"] == "logical_topology_update"]
+        assert len(journal) == 6 and journal[-1]["request"]
+        (page,) = [e["feedback"]["derived"] for e in events if e.get("name") == "query_topology"]
+    folder = tmp_path / "work/topology"
+    data = json.loads((folder / "functional.json").read_text())
+    assert data["rows"] == page["rows"]
+    assert data["agent_relations"] == page["agent_relations"]
+    assert [r["actor"] for r in data["agent_relations"]] == ["A1", "A2"]
+    assert data["challenges"] == page["challenges"]
+    assert data["challenges"][0]["challenges"] == "LT2"
+    assert "Check peer &#124; state" in (folder / "functional.md").read_text()
+    assert not json.loads((folder / "l2.json").read_text())["agent_relations"]
+
+
+async def test_challenge_analyzer_and_filter_agent_relations(tmp_path):
+    folder = tmp_path / "work/topology"
+
+    def updates():
+        row = json.loads((folder / "functional.json").read_text())["rows"][0]
+        assert row["origin"] == "analyzer"
+        item = dict(
+            action="add",
+            source="EXAMPLE",
+            relation="uses",
+            target="EXAMPLE:Vlanif20",
+            basis="inferred",
+            evidence_refs=["E1"],
+        )
+        return dict(
+            updates=[
+                dict(
+                    action="challenge",
+                    id=row["id"],
+                    note="Recheck configuration",
+                    evidence_refs=["E1"],
+                ),
+                dict(action="retract", id=row["id"]),
+                dict(item, layer="l2", vlan=20),
+                dict(item, layer="l3", dst_ip="192.0.2.1"),
+                dict(item, layer="physical", origin="analyzer", evidence_refs=["E2", "O1"]),
+            ]
+        )
+
+    actions = [
+        ("record_evidence", dict(path="EXAMPLE/display_vrrp_verbose.txt", line_ranges=[[1, 3]])),
+        ("read_evidence", dict(evidence_id="E1")),
+        ("update_logical_topology", updates),
+        query(layer="functional"),
+        query(layer="l2", vlan=20, device="EXAMPLE"),
+        query(layer="l2", vlan=30),
+        query(layer="l3", dst_ip="192.0.2.1", relation="uses"),
+        query(layer="l3", dst_ip="192.0.2.2"),
+    ]
+    store, _ = await run(tmp_path, {"EXAMPLE": {VRRP: MASTER}}, actions)
+    with store.transaction() as tx:
+        events = tx.diagnosis_events(CASE)
+        (feedback,) = [e["feedback"] for e in events if e.get("name") == "update_logical_topology"]
+        assert {e["path"] for e in feedback["errors"]} == {
+            "updates[1].id",
+            "updates[4].layer",
+            "updates[4].origin",
+            "updates[4].evidence_refs[0]",
+            "updates[4].evidence_refs[1]",
+        }
+        page, *others = [
+            e["feedback"]["derived"] for e in events if e.get("name") == "query_topology"
+        ]
+        assert page["rows"][0]["id"] == page["challenges"][0]["challenges"]
+        assert [len(p["agent_relations"]) for p in others] == [1, 0, 1, 0]
+        assert not tx.topology(CASE).nodes
+    assert "Recheck configuration" in (folder / "functional.md").read_text()
 
 
 async def test_verifier_graph_updates_without_topology(tmp_path):

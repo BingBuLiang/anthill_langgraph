@@ -171,7 +171,13 @@ class HarnessTools:
             if ("workspace" in self.hooks and {"update_ledger", "bash"} <= self.menu.keys()
                     and self.actor == tx.execution(self.case)[0]):
                 folder = self.hooks["workspace"].agent(self.actor).topology
-                self.ledger_path = folder / "ledger.json"
+                ledger = folder.parent / "ledger"
+                ledger.mkdir(exist_ok=True)
+                self.ledger_path = ledger / "ledger.json"
+                # Older recorded commands use the private topology mount.
+                alias = folder / "ledger.json"
+                if not alias.is_symlink():
+                    alias.symlink_to("../ledger/ledger.json")
             self.sync_ledger(tx)
             graph = load_task_graph(tx, self.case, self.actor)
             aliases = {v: k for k, v in graph.communication_ids().items()} if graph else {}
@@ -208,8 +214,24 @@ class HarnessTools:
                         "Visibility grants no citation or editing rights. "
                         "Check original evidence and seek counterevidence independently."
                     )
+            files = self.hooks.get("topology_files")
+            if files and {"bash", "query_topology"} <= self.menu.keys():
+                files.attach(tx, self.actor)
+                task["topology_files"] = (
+                    "In /workspace/topology read functional.md for tables and physical.json, "
+                    "l2.json, l3.json, functional.json for details. Use as leads only. "
+                    "Use observation_index.json → observations[ID].path relative to observations. "
+                    "For null paths use read_observation. Verify original lines before citing."
+                )
+                if "update_logical_topology" in self.menu:
+                    task["topology_files"] += (
+                        " Optionally batch reusable relations via update_logical_topology "
+                        "within this assignment. Updates are never required for completion. "
+                        "Never expand a delegation to maintain topology."
+                    )
             if self.ledger_path:
-                task["diagnostic_ledger"] = "/workspace/topology/ledger.json"
+                task["business_view"] = "Optional private notes in /workspace/work/business.md."
+                task["diagnostic_ledger"] = "/workspace/ledger/ledger.json"
             if contract.excluded_fault_targets:
                 task["excluded_fault_targets"] = sorted(contract.excluded_fault_targets)
             if self.initial:
@@ -391,6 +413,10 @@ class HarnessTools:
             record_reply(tx, self.case, self.actor, turn, reply)
             if not reply.get("tool_calls"):
                 tx.end_turn(self.case, turn)
+        # Acknowledging Bash output can register additional static observations.
+        if bodies and (files := self.hooks.get("topology_files")):
+            with self.store.transaction(write=False) as tx:
+                files.refresh_index(tx)
         self.written[self.actor] = written
         return selected, refs
 
@@ -480,6 +506,13 @@ class HarnessTools:
                 )
                 if fresh and "expand_topology" in self.hooks:
                     self.hooks["expand_topology"](tx, self.case)
+                if files := self.hooks.get("topology_files"):
+                    if name in {
+                        "read_cli", "record_topology", "correct_topology", "update_logical_topology"
+                    }:
+                        files.refresh(tx)
+                    elif name == "record_evidence":
+                        files.refresh_index(tx)
                 if fresh or name in {"query_topology", "trace_path", "update_ledger"}:
                     self.sync_ledger(tx)
             if knowledge := self.hooks.get("knowledge_files"):
