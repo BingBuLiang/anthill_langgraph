@@ -43,7 +43,8 @@ Bash starts in /workspace/observations, the authorized read-only DEVICE/FILE.txt
 Inventory, selected topology and skills are read-only sibling directories.
 Search across devices as leads warrant.
 Use grep, rg, find, diff, awk, sed or Python.
-Prefer targeted excerpts.
+For targeted excerpts, use `cat -n DEVICE/FILE.txt | sed -n '10,20p'` to keep original line numbers.
+Numbering after slicing restarts at 1 and can misidentify the source lines.
 Use read_cli for missing or fresh state.
 Availability, successful commands and empty searches alone prove neither coverage nor absence.
 Filtered and derived output is not evidence.

@@ -61,20 +61,36 @@ def received_content(tx, case_id, actor):
     return lambda ref, result_ref=None: receipt(ref, result_ref) is not None
 
 
-def require_content(received, refs, field=None, *, result_ref=None):
+def require_content(received, refs, field=None, *, result_ref=None, lookup=None):
     """Accept a ref-to-field mapping or a group of refs sharing one field."""
     missing = [ref for ref in dict.fromkeys(refs) if not received(ref, result_ref)]
     if missing:
         if field is None:
             field = refs[missing[0]]
-        guidance = (
-            "Obtain missing full spans via read_evidence "
-            "or read_observation in a model input. Do not re-register or reread complete spans. "
+        # Callers bind authorized IDs first. Never expose source text or archive paths.
+        locators = []
+        if lookup is not None:
+            for ref in missing:
+                try:
+                    observation, span = lookup(ref)
+                except (DomainError, KeyError):
+                    continue
+                locators.append(
+                    f"{ref} ({span.observation_id}, {observation.device}, {observation.command}, "
+                    f"{span.stream} lines {span.start_line}-{span.end_line})"
+                )
+        guidance = "Missing: " + ", ".join(missing) + ". "
+        if locators:
+            guidance += " | ".join(locators) + ". "
+        guidance += (
+            "Check that each ID matches the intended source. Correct any wrong IDs. "
+            "For the remaining spans, use read_evidence or read_observation for the full text. "
+            "Do not re-register or reread complete spans."
         )
         if result_ref:
-            guidance += "Coverage was missing at save time. Use save_diagnosis for a new Result. "
+            guidance += " Coverage was missing at save time. Use save_diagnosis for a new Result."
         raise ReferenceIssue(
             "EVIDENCE", "CONTENT_REQUIRED", field, missing[0],
-            guidance=guidance + "Missing: " + ", ".join(missing),
+            guidance=guidance,
             details={"referenceable": received(missing[0])},
         )

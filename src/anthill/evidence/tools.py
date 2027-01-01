@@ -195,19 +195,19 @@ class WorkspaceEvidenceTool(RecordEvidenceTool):
     input_model = WorkspaceEvidence
     description = """Register original workspace lines as shared Evidence using path and line_ranges.
     Use DEVICE/FILE.txt relative to /workspace/observations, without ./ (stdout only).
-    Use original 1-based inclusive line numbers, e.g. from grep -n or cat -n.
-    Do not cite transformed output or private files. No prior read_cli or observation ID
-    is needed for files already available. For changing captures, also supply snapshot_id
-    from the Bash result you inspected. Re-read after a snapshot conflict.
+    Use original 1-based inclusive line numbers from grep -n or cat -n before slicing.
+    Do not cite transformed output or private files.
+    Files already available need no prior read_cli or observation ID.
+    For changing captures, supply snapshot_id from Bash and re-read after a snapshot conflict.
 
     Single excerpt: {"path":"DEVICE/display_lldp_neighbor_brief.txt","line_ranges":[[3,4]]}
     Disjoint excerpts: {"path":"DEVICE/display_current-configuration.txt","line_ranges":[[10,20],[35,40]]}
 
-    Alternatively use observation_id instead of path, without snapshot_id, for an existing
-    observation (e.g. from read_cli). Supply exactly one source. Select the fewest lines
-    showing the facts and context. Any invalid range rejects the batch. An empty selection
-    does not establish absence. Each distinct excerpt returns a reusable Evidence ID,
-    not text. Use read_evidence before citing an excerpt you have not fully read.
+    For an existing observation use observation_id instead of path, without snapshot_id.
+    Supply exactly one source and select the fewest lines showing the facts and context.
+    Any invalid range rejects the batch. An empty selection does not establish absence.
+    Each distinct excerpt returns a reusable Evidence ID.
+    Use read_evidence before citing an excerpt you have not fully read.
     """
 
     def __init__(self, workspace):

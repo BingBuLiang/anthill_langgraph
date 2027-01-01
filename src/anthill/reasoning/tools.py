@@ -7,7 +7,7 @@ from re import fullmatch
 from pydantic import TypeAdapter, ValidationError
 from anthill.contracts.errors import ContractViolation, DomainError
 from anthill.contracts.references import ReferenceIssue, bind_delivered_version
-from anthill.evidence.sources import evidence_source
+from anthill.evidence.sources import evidence_source, validation_sources
 from anthill.host.grounding import received_content, require_content
 from anthill.host.history import (
     assigned_hypotheses,
@@ -442,7 +442,8 @@ def commit_cognition(tx, case_id, actor, proposal, *, material, topology_basis):
     def validate_relations(commit, fields):
         check_directions(
             state, commit, fields, evidence, structure_version,
-            partial(require_content, received_content(tx, case_id, actor)),
+            partial(require_content, received_content(tx, case_id, actor),
+                    lookup=validation_sources(tx, case_id)),
         )
         if not isinstance(proposal, ClaimBatch):
             return

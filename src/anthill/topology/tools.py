@@ -9,7 +9,9 @@ from pydantic import ValidationError
 from anthill.tools.feedback import FeedbackError, ToolFeedback
 
 from anthill.contracts.errors import DomainError
+from anthill.contracts.references import ReferenceIssue
 from anthill.evidence.anchors import observation_citation
+from anthill.evidence.sources import validation_sources
 from anthill.host.budget import BudgetResource, charge, reserve_tool
 from anthill.host.grounding import received_content, require_content
 from anthill.host.history import material_delivered
@@ -52,7 +54,7 @@ def limited_topology(bind, tx, case_id, actor, args):
 
 
 def apply_topology(original, action: RecordTopology | CorrectTopology, *, visible_graph, source,
-                   received):
+                   received, lookup=None):
     """Return a changed graph and item feedback. Invalid common sources reject the batch."""
     compile_proposal = (compile_record_topology if isinstance(action, RecordTopology)
                         else compile_correct_topology)
@@ -81,7 +83,8 @@ def apply_topology(original, action: RecordTopology | CorrectTopology, *, visibl
 
     publishes = isinstance(action, RecordTopology) and action.basis != "unresolved"
     if publishes:
-        require_content(received, (ref for ref in refs if ref.startswith("E")), "sources")
+        require_content(received, (ref for ref in refs if ref.startswith("E")), "sources",
+                        lookup=lookup)
 
     items = (compile_proposal(action, sources=list(dict.fromkeys(refs)))
              if isinstance(action, RecordTopology) else compile_proposal(action))
@@ -115,11 +118,11 @@ def apply_topology(original, action: RecordTopology | CorrectTopology, *, visibl
         if op.basis != "unresolved":
             try:
                 require_content(received, (ref for ref in bound if ref.startswith("E")),
-                                f"{item.path}.sources")
-            except DomainError as error:
+                                f"{item.path}.sources", lookup=lookup)
+            except ReferenceIssue as error:
                 bound_items.append(item._replace(operation=None, error={
                     "path": f"{item.path}.sources", "code": "CONTENT_REQUIRED",
-                    "guidance": "Read the cited Evidence before retrying this correction.",
+                    "guidance": error.guidance,
                 }))
                 continue
         bound_items.append(item._replace(operation=op.model_copy(update={"sources": list(dict.fromkeys(bound))})))
@@ -326,7 +329,7 @@ def update_topology(tx, case_id, actor, action: RecordTopology | CorrectTopology
     try:
         graph, feedback = apply_topology(
             original, action, visible_graph=visible_graph, source=source,
-            received=received_content(tx, case_id, actor),
+            received=received_content(tx, case_id, actor), lookup=validation_sources(tx, case_id),
         )
         # Source scans and their charges precede this savepoint; graph publication,
         # feature side effects and feedback serialization succeed or roll back together.

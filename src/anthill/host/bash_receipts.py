@@ -8,11 +8,52 @@ from anthill.evidence.anchors import window_ref
 from anthill.evidence.raw_outputs import MAX_CAPTURE_BYTES, RawOutputError
 
 
+def _grep_labels(index, paths):
+    # grep -nH and its context lines. Paths are hints only, never proof of access.
+    labels = {}
+    for shown in list(index):
+        match = re.match(rb"(?:\./)?([^:\n]+?)([:\-])([1-9][0-9]*)\2", shown)
+        if not match:
+            continue
+        path = match[1].decode()
+        if path not in paths:
+            continue
+        numbered = shown[match.start(3):]
+        index.setdefault(numbered, [])
+        labels[shown] = (path, match[3], numbered, len(shown) - match.end())
+    return labels
+
+
+def _check_numbering(displayed, rows):
+    # A sliced, then renumbered cat block can accidentally match isolated lines
+    # at the start of the file. Require one consistent run at the stated positions.
+    i = 0
+    while i < len(displayed):
+        start = i
+        if not displayed[i].startswith(b"     1\t"):
+            i += 1
+            continue
+        candidates = None
+        while i < len(displayed):
+            number = i - start + 1
+            line = displayed[i]
+            if not line.startswith(f"{number:6}\t".encode()):
+                break
+            hits = rows[i]
+            paths = {path for path, n, _, _ in hits if n == number} if len(hits) <= 64 else set()
+            candidates = paths if candidates is None else candidates & paths
+            i += 1
+        if not candidates:
+            for j in range(start, i):
+                rows[j] = []
+
+
 def _match(workspace, paths, output):
     # Split on LF only. Every original byte, including CR and trailing space,
     # must appear in the model input. Generate display labels from archive positions.
     displayed = list(BytesIO(output))
     index = {line: [] for line in displayed}
+    labels = _grep_labels(index, paths)
     # Multiple files can share one output. A labelled boundary may touch an
     # unterminated final line. Require its entire EOF text, never a free prefix.
     endings = {}
@@ -57,18 +98,29 @@ def _match(workspace, paths, output):
                         hits.append((path, number, left, right))
             left = right
 
+    for shown, (path, number, numbered, size) in labels.items():
+        # A filename cannot break ties or override a literal match.
+        hits = index[numbered]
+        if len(hits) != 1:
+            continue
+        source, n, left, right = hits[0]
+        if source == path and str(n).encode() == number and right - left == size:
+            index[shown] = [] if index[shown] else hits
+    rows = [index[line] for line in displayed]
+    _check_numbering(displayed, rows)
+
     # A shared header is attributable only when adjacent lines disambiguate
     # the contiguous block. Never break ties using device order or a requested ID.
     matches = []
     cursor = 0
     while cursor < len(displayed):
-        starts = index[displayed[cursor]]
+        starts = rows[cursor]
         cursor += 1
         if not starts or len(starts) > 64:
             continue
         runs = {(path, n): (n, left, right) for path, n, left, right in starts}
         while cursor < len(displayed):
-            next_rows = index[displayed[cursor]]
+            next_rows = rows[cursor]
             if len(next_rows) > 64:
                 break
             continued = {}

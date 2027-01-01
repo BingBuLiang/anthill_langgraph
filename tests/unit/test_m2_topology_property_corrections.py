@@ -102,14 +102,20 @@ def test_apply_corrections_in_order_with_partial_failure():
 
 
 def test_unread_evidence_rejects_only_its_correction():
+    from types import SimpleNamespace
+
+    observation = SimpleNamespace(device="SW", command="show interfaces")
+    span = SimpleNamespace(observation_id="O7", stream="stdout", start_line=5, end_line=9)
     pool = graph()
     action = CorrectTopology(corrections=[
         {"action": "retract", "relation_id": "e1", "reason": "wrong"},
         {"action": "replace_property", "node_id": "a", "property": "x", "value": 3, **T},
     ])
     result, feedback = apply_topology(pool, action, visible_graph=lambda g: g,
-                                      source=lambda ref: ref + "@1", received=lambda *args: False)
+                                      source=lambda ref: ref + "@1", received=lambda *args: False,
+                                      lookup=lambda ref: (observation, span))
     assert feedback["status"] == "PARTIAL"
+    assert "E2 (O7, SW, show interfaces, stdout lines 5-9)" in feedback["errors"][0]["guidance"]
     assert [(e["path"], e["code"]) for e in feedback["errors"]] == [
         ("corrections[1].sources", "CONTENT_REQUIRED")]
     assert result.edges["e1"].retracted

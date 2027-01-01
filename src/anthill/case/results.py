@@ -308,7 +308,7 @@ def _result_binder(tx, case, actor, topology_basis, check_output):
                 field = "basis"
                 raise ContractViolation("PARTIAL_SUBSTANTIVE_BASIS_REQUIRED")
             if not content_verified:
-                require_content(received_span, direct, result_ref=result_ref)
+                require_content(received_span, direct, result_ref=result_ref, lookup=lookup)
         except (PermissionDenied, ContractViolation) as error:
             if isinstance(error, RawOutputError) or str(error).startswith("EVIDENCE_ARCHIVE_INTEGRITY"):
                 raise

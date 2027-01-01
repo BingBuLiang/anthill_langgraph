@@ -150,3 +150,71 @@ def test_mixed_displays_need_unambiguous_source_and_exact_positions(dynamic):
     assert not check(TEXT, with_duplicate)  # O3 changed the snapshot
     assert not check(TEXT, with_duplicate)  # still ambiguous on the new snapshot
     assert check(TEXT, ["CE/test.txt"])[0]["observation_id"] == "O3"
+
+
+def test_filename_and_original_line_must_agree(dynamic):
+    _, record, check = dynamic
+    (expected,) = check("2: two \n")
+    assert check(f"{PATH}:2: two \n") == [expected]
+    assert check(f"./{PATH}-2- two \n") == [expected]
+    assert not check(f"{PATH}:1: two \n")
+    assert not check(f"{PATH}:2: two\n")
+    assert not check(f"{PATH}:2: two \n", truncated=True)
+    assert not check("CE/unread.txt:2: two \n")
+    record("O2", command="show ip", data=b"other\n two \n")
+    paths = [PATH, "CE/show_ip.txt"]
+    assert not check(f"{PATH}:2: two \n", paths)  # changed snapshot
+    assert not check(f"{PATH}:2: two \n", paths)  # ambiguous even with a label
+    assert not check("CE/show_ip.txt:1:one\r\n", paths)
+    assert not check(f"{PATH}:1:one\r\n", ["CE/show_ip.txt"])
+
+
+def test_slice_then_number_does_not_credit_coincidental_lines(dynamic):
+    _, record, check = dynamic
+    record("O2", command="ip addr", data=b"header\n#\nstart\n#\nend\n")
+    assert not check("start\n")  # changed snapshot
+    assert not check("     1\tstart\n     2\t#\n     3\tend\n")
+    (window,) = check("     3\tstart\n     4\t#\n     5\tend\n")
+    assert window["text"] == "start\n#\nend\n"
+    assert window["start_byte"] == len(b"header\n#\n")
+
+
+@pytest.mark.asyncio
+async def test_missing_spans_identify_only_authorized_sources(tmp_path, monkeypatch):
+    from anthill.contracts.references import ReferenceIssue
+    from anthill.evidence.sources import validation_sources
+    from anthill.host.grounding import received_content, require_content
+
+    store = SQLiteDomainStore(tmp_path / "missing.db")
+    record, call, _, actor, _ = archive_case(store, CASE)
+    record(command="ip addr", data=b"private first\nprivate second\n")
+    await call("record_evidence", observation_id="O1", line_ranges=[[1, 1], [2, 2]])
+    with store.transaction(write=False) as tx:
+        received = received_content(tx, CASE, actor)
+        lookup = validation_sources(tx, CASE)
+        with pytest.raises(ReferenceIssue) as rejected:
+            require_content(received, ["E1", "E2", "E1"], "sources", lookup=lookup)
+        error = rejected.value
+        assert error.code == "EVIDENCE_CONTENT_REQUIRED" and error.field == "sources"
+        assert "Missing: E1, E2." in error.guidance
+        assert error.guidance.count("E1 (O1, CE, ip addr, stdout lines 1-1)") == 1
+        assert "E2 (O1, CE, ip addr, stdout lines 2-2)" in error.guidance
+        assert "private" not in error.guidance and "read_evidence" in error.guidance
+        assert not received("E1") and not received("E2")
+        with pytest.raises(ReferenceIssue) as unknown:
+            require_content(received, ["E99"], "sources", lookup=lookup)
+        assert "ip addr" not in unknown.value.guidance
+
+        monkeypatch.setattr("anthill.evidence.sources.authorized_source", lambda *_: False)
+        with pytest.raises(ReferenceIssue) as denied:
+            require_content(received, ["E1"], "sources", lookup=validation_sources(tx, CASE))
+        assert "ip addr" not in denied.value.guidance and "O1" not in denied.value.guidance
+
+
+def test_filename_prefix_cannot_turn_literal_text_into_a_numbered_match(dynamic):
+    _, record, check = dynamic
+    record("O2", command="ip addr", data=b"first\n2:literal\n3:other\n")
+    assert not check("first\n")  # refresh
+    assert not check(f"{PATH}:2:literal\n")
+    assert not check(f"{PATH}:3:other\n")
+    assert check(f"{PATH}:2:2:literal\n")[0]["text"] == "2:literal\n"
