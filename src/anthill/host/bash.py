@@ -181,6 +181,12 @@ class Worker:
 
 
 class BashInput(ToolInput):
+    purpose: str = Field(
+        min_length=1,
+        max_length=1600,
+        pattern=r"\S",
+        description="What this investigation should clarify and why it matters.",
+    )
     command: str = Field(min_length=1)
     timeout_ms: StrictInt = Field(default=30000, ge=100, le=120000)
 

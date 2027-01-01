@@ -17,7 +17,9 @@ HERE = Path(__file__).resolve().parent
 
 
 def bash(command):
-    return "bash", dict(command=command)
+    return "bash", dict(
+        purpose="Check endpoint state and private workspace continuity.", command=command
+    )
 
 
 def steps():

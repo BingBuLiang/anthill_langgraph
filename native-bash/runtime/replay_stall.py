@@ -24,6 +24,10 @@ def replay(trace, question):
             json.loads("".join(e.get("delta", {}).get("partial_json", "") for e in events))
         )
     assert len(commands) == len(actions)
+    # Historical Bash calls predate purpose. Deliberately vary only the annotation
+    # on repeated commands, without attributing synthetic intent to the model.
+    for number, args in enumerate(commands, 1):
+        args["purpose"] = f"Offline replay {number}: verify repeat detection (synthetic)."
     index = 0
     run = Worker.run
 
@@ -63,14 +67,19 @@ def replay(trace, question):
             if role != SCOPING:
                 return super().__call__(role, request)
             if not index:
+                schemas = {t["name"]: t["input_schema"] for t in request["tools"]}
+                for tool in ("bash", "read_cli"):
+                    assert "purpose" in schemas[tool]["required"]
                 return "bash", commands[0]
+            feedback = json.loads(block["content"][0]["text"])
+            if "output" not in feedback:
+                return "Yield"
+            prior = request["messages"][-2]["content"]
+            assert next(b for b in prior if b["type"] == "tool_use")["input"] == commands[index - 1]
             if index == 75:
                 assert "repeating the exact same tool call" in blocks[1]["text"]
             elif index in (77, 80):
                 assert f"consecutive_calls: {index - 72}" in blocks[1]["text"]
-            feedback = json.loads(block["content"][0]["text"])
-            if "output" not in feedback:
-                return "Yield"
             notice = feedback.pop("stall_feedback", None)
             offer = feedback.pop("handoff", None)
             assert feedback == actions[index - 1]["feedback"]
@@ -120,6 +129,12 @@ def replay(trace, question):
     assert "anthill.host.loop" not in sys.modules
     assert "anthill.context.projection" not in sys.modules
     assert "anthill.context.working_set" not in sys.modules
+    trace_rows = json.loads((directory / "multi_agent_trace.json").read_text())["events"]
+    reads = [row["investigation"] for row in trace_rows if "investigation" in row]
+    assert len(reads) >= len(commands)
+    for i, args in enumerate(commands):
+        assert reads[i]["purpose"] == args["purpose"] and reads[i]["command"] == args["command"]
+        assert reads[i]["result"] == actions[i]["feedback"]
     samples = directory / "sdk"
     samples.mkdir(mode=0o700)
     with (directory / "dsh.jsonl").open() as stream:

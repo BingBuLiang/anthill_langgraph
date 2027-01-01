@@ -80,17 +80,19 @@ def export(directory):
                     result=last_action["feedback"],
                 )
             result = tool.get("result", {})
-            if (
-                tool.get("args", {}).get("command")
-                and isinstance(result, dict)
-                and "output" in result
-            ):
+            args = tool.get("args") or {}
+            if args.get("command"):
+                device = f" · {escape(str(args['device']))}" if args.get("device") else ""
                 parts.append(
-                    f"<pre>{escape(tool['args']['command'])}</pre>"
-                    f"<pre>{escape(result['output'])}</pre>"
+                    f"<b>调查目的</b><pre>{escape(str(args.get('purpose') or '未记录'))}</pre>"
+                    f"<b>命令{device}</b><pre>{escape(str(args['command']))}</pre>"
                 )
-                result = {k: v for k, v in result.items() if k != "output"}
-                parts.append(f"<b>执行状态</b><pre>{pretty(result)}</pre>")
+                if isinstance(result, dict) and "output" in result:
+                    parts.append(f"<b>执行结果</b><pre>{escape(result['output'])}</pre>")
+                    result = {k: v for k, v in result.items() if k != "output"}
+                    parts.append(f"<b>执行状态</b><pre>{pretty(result)}</pre>")
+                else:
+                    parts.append(f"<b>执行结果</b><pre>{pretty(result)}</pre>")
                 continue
             parts.append(
                 f"<b>工具参数</b><pre>{pretty(tool.get('args'))}</pre>"

@@ -239,6 +239,7 @@ class HarnessBackend:
         (self.root / "patch.yml").write_text(
             (HERE / "isolated.yml")
             .read_text()
+            .replace("REMINDER_PATH", json.dumps(str(HERE / "repeat.mjs")))
             .replace("PLUGIN_PATH", json.dumps(str(HERE / "bridge.mjs")))
         )
         # SDK inherits the entire Python environment. Only forward these values to Node.

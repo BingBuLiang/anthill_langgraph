@@ -416,7 +416,7 @@ def action_identity(call):
         elif name in {"recall_context", "query_topology"}:
             args = {k: v for k, v in args.items() if v is not None}
         if name in OBSERVATION_READ_ACTIONS | OBSERVATION_SEARCH_ACTIONS | {
-            "read_cli", "search_evidence", "recall_context", "query_topology",
+            "bash", "read_cli", "search_evidence", "recall_context", "query_topology",
         }:
             args.pop("purpose", None)
         if name == "finish_diagnosis":

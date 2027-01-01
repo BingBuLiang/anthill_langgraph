@@ -1,5 +1,6 @@
 """Export recorded execution events in order."""
 
+import json
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -18,6 +19,25 @@ def _text(value: JsonValue) -> str:
     if not isinstance(value, str):
         return ""
     return " ".join("".join(char if char.isprintable() else " " for char in value).split())
+
+
+def _investigation(tx, case_id, event):
+    """Join the recorded call to its own outcome without changing the Case journal."""
+    _, reply, _ = tx.turn(case_id, event["turn"])
+    call = reply["tool_calls"][event["ordinal"]]
+    args = call["function"]["arguments"]
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError:
+            args = {}
+    if not isinstance(args, dict):
+        args = {}
+    fields = {k: args[k] for k in ("purpose", "device", "command") if k in args}
+    return dict(
+        tool=event["name"], call_id=call["id"], **fields,
+        result=event.get("feedback") or event.get("result") or event.get("reason_code"),
+    )
 
 
 def _steps(events: Iterable[dict[str, JsonValue]]) -> Iterable[dict[str, JsonValue]]:
@@ -43,7 +63,17 @@ def _steps(events: Iterable[dict[str, JsonValue]]) -> Iterable[dict[str, JsonVal
 def export_agent_trajectory(
     directory: Path, case_id: str, diagnosis_events: Iterable[dict[str, JsonValue]], *, db_path: Path,
 ) -> Path:
-    steps = list(_steps(diagnosis_events))
+    events = tuple(diagnosis_events)
+    steps = list(_steps(events))
+    reads = [s for s in steps if s["kind"] == "action"
+             and events[s["source_sequence"] - 1].get("name") in ("bash", "read_cli")]
+    if reads:
+        from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
+
+        with SQLiteDomainStore(db_path, read_only=True).transaction(write=False) as tx:
+            for step in reads:
+                event = events[step["source_sequence"] - 1]
+                step["investigation"] = _investigation(tx, case_id, event)
     for sequence, step in enumerate(steps, 1):
         step["sequence"] = sequence
     directory.mkdir(parents=True, exist_ok=True)

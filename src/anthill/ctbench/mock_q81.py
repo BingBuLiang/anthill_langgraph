@@ -29,7 +29,7 @@ class Q81Model:
 
     def scope(self):
         yield
-        hit = yield "bash", dict(command=SEARCH)
+        hit = yield "bash", dict(purpose="Locate the destination device.", command=SEARCH)
         path, line, _ = hit["output"].splitlines()[0].split(":", 2)
         path = path.removeprefix("./")
         yield (
@@ -50,7 +50,10 @@ class Q81Model:
         refs = task["messages"][0].get("references", [])
         scan = yield (
             "bash",
-            dict(command="find . -type f | wc -l; " + SEARCH + " | tee /workspace/work/hits"),
+            dict(
+                purpose="Check capture coverage and locate endpoint configurations.",
+                command="find . -type f | wc -l; " + SEARCH + " | tee /workspace/work/hits",
+            ),
         )
         if refs:
             ref = refs[0]
@@ -80,7 +83,13 @@ class Q81Model:
         report = yield "Yield"
         if not any(m.get("primitive") == "REPORT" for m in report["messages"]):
             raise ValueError("Missing verification report")
-        saved_hits = yield "bash", dict(command="cat /workspace/work/hits")
+        saved_hits = yield (
+            "bash",
+            dict(
+                purpose="Compare saved endpoint matches after verification.",
+                command="cat /workspace/work/hits",
+            ),
+        )
         if saved_hits["output"] != scan["output"].partition("\n")[2]:
             raise ValueError("Private analysis did not survive session resumption")
         saved = yield (
@@ -101,7 +110,13 @@ class Q81Model:
     def verify(self):
         task = yield
         request = task["messages"][0]
-        hit = yield "bash", dict(command="test ! -e /workspace/work/hits && " + SEARCH)
+        hit = yield (
+            "bash",
+            dict(
+                purpose="Independently verify the destination address assignment.",
+                command="test ! -e /workspace/work/hits && " + SEARCH,
+            ),
+        )
         path, line, _ = hit["output"].splitlines()[0].split(":", 2)
         saved = yield (
             "record_evidence",

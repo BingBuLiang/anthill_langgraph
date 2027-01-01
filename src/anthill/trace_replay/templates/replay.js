@@ -403,6 +403,16 @@ function actionPurpose(e,inline=false){
   const content='<b>Purpose · 操作目的</b><br><span>'+esc(purpose)+'</span>'
   return inline?'<div class="purpose">'+content+'</div>':'<button class="purpose" data-purpose>'+content+'</button>'
 }
+function investigation(e){
+  const {name,args}=e.tool||{}
+  if(!['bash','read_cli'].includes(name))return ''
+  const result=actionResult(e.raw)??e.raw
+  const device=args?.device?' · '+args.device:''
+  const output=result.output??result.text
+  const status=[result.exit_code!=null?'exit '+result.exit_code:'',result.timed_out?'超时':'',result.truncated?'已截断':''].filter(Boolean)
+  return fold('命令'+device,args?.command,true)+
+    fold(['执行结果',...status].join(' · '),output===''?'（空输出）':output??result,true)
+}
 function inspector(){
   const p=cur.raw.payload||cur.raw, round=cur.call?past.filter(e=>e.call===cur.call):[]
   const req=round.find(e=>e.request||e.kind==="provider_request"), res=round.find(e=>e.response)
@@ -417,9 +427,9 @@ function inspector(){
   const actions=round.filter(e=>e.tool||e.read||e.failure||e.message||e.changes.length||/turn|tool_result|action_result/.test(e.kind))
   return `<small>事件 #${n} · ${esc(cur.time?cur.time.slice(11,23)+" UTC":"未记录时间")}</small>
     <h2>${esc(title(cur))}</h2><b class="${cur.failure?'bad':''}">${esc(cur.result)}</b>
-    ${actionPurpose(cur)}
+    ${actionPurpose(cur)}${investigation(cur)}
     ${fold('原始事件 · '+cur.kind,cur.raw)}
-    ${cur.tool?fold('Action · '+cur.tool.name+' · 参数 JSON',cur.tool.args,true):''}
+    ${cur.tool?fold('Action · '+cur.tool.name+' · 参数 JSON',cur.tool.args,!['bash','read_cli'].includes(cur.tool.name)):''}
     ${(cur.read||activity.observations.has(oid))&&state.has(oid)?echoFold('原始回显',state.get(oid).value.streams.stdout,oid):''}
     ${referenced.map(c=>keyButton(c,c.value.device+' · '+(c.value.command??c.value.payload?.executed_command??''))).join('')}
     <h3>本步变更</h3><p>${delta(cur)}</p>

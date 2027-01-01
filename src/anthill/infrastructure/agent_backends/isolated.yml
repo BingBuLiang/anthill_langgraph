@@ -15,7 +15,7 @@
   disabled: true
 - insert:
     - id: repeat-tool-reminder
-      name: '@deepseek-ai/dsh-repeat-tool-reminder'
+      name: REMINDER_PATH
       config:
         thresholds: [3, 5, 8]
         exclude: [todo_write, team_task_update, update_goal]

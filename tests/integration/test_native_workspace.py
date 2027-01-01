@@ -16,8 +16,28 @@ from anthill.ctbench.session import CTBenchEnvironment
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 
 
+def test_bash_purpose_is_required_but_not_part_of_identity():
+    from pydantic import ValidationError
+
+    from anthill.context.feedback import action_identity
+    from anthill.host.bash import BashInput
+
+    for args in ({}, {"purpose": ""}, {"purpose": "  "}, {"purpose": 1}):
+        with pytest.raises(ValidationError):
+            BashInput(command="pwd", **args)
+
+    def identity(purpose, command="pwd", timeout_ms=30000):
+        args = BashInput(purpose=purpose, command=command, timeout_ms=timeout_ms)
+        fn = {"name": "bash", "arguments": args.model_dump_json()}
+        return action_identity({"function": fn})[0]
+
+    assert identity("check location") == identity("verify working directory")
+    assert identity("check location") != identity("check location", "ls")
+    assert identity("check location") != identity("check location", timeout_ms=100)
+
+
 def bash(command):
-    return "bash", dict(command=command)
+    return "bash", dict(purpose="Check the authorized workspace.", command=command)
 
 
 @pytest.mark.skipif(not os.getenv("TEST_NATIVE_BASH"), reason="requires isolated Docker image")
@@ -222,6 +242,7 @@ async def test_matrix(tmp_path, monkeypatch, number, group):
 
     from anthill.ctbench.case import CTBenchCase
     from anthill.ctbench.client import HTTPReply
+    from anthill.infrastructure.agent_trajectory import export_agent_trajectory
 
     if number == 81 and not os.getenv("Q81"):
         pytest.skip("provide Q81 capture directory")
@@ -312,6 +333,18 @@ async def test_matrix(tmp_path, monkeypatch, number, group):
         topology_mode="disabled",
     )
     assert len(wires) == 5
+    with store.transaction(write=False) as tx:
+        journal = tx.diagnosis_events(CASE)
+    path = export_agent_trajectory(tmp_path, CASE, journal, db_path=store.path)
+    rows = json.loads(path.read_text())["events"]
+    investigations = [r["investigation"] for r in rows if "investigation" in r]
+    assert [r["tool"] for r in investigations] == (
+        ["read_cli"] if group == "A" else ["read_cli", "bash"]
+    )
+    assert investigations[0]["purpose"] == read(cmd)[1]["purpose"]
+    assert investigations[0]["command"] == cmd
+    for row in investigations:
+        assert row["result"] == actions(store, row["tool"])[0]["feedback"]
 
     def encode(v):
         return json.dumps(v, separators=(",", ":"), ensure_ascii=False).encode()
@@ -490,7 +523,7 @@ async def test_repeated_output(tmp_path, monkeypatch):
         if n == 3:
             return [bash("true")]
         if n == 4:
-            return [("bash", {"command": "sleep 2", "timeout_ms": 100})]
+            return [("bash", {"purpose": "Check timeout", "command": "sleep 2", "timeout_ms": 100})]
         if n >= 9:
             assert "FIRST_ONLY" not in json.dumps(wires[-1])
         return [bash(f"printf constant # {n}")]
