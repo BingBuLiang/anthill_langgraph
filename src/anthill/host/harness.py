@@ -48,6 +48,7 @@ class HarnessTools:
             if not auth(tx, self.case, self.actor, "invoke", role):
                 raise ContractViolation("POLICY_DENIED")
             self.events = []
+            self.yielded = False
             self.receipt = None
             self.previous = None
             for seq, e in tx.pending(self.case, self.actor):
@@ -245,6 +246,12 @@ class HarnessTools:
             ):
                 tx.change_status(self.case, self.actor, "RUNNING", "SUSPENDED")
 
+            self.yielded = (
+                tx.instances(self.case)[self.actor]["status"] != "RUNNING"
+                or name == "finish_diagnosis"
+                and event["outcome"] == "ACCEPTED"
+            )
+
         key = lookup_key({"function": {"name": name, "arguments": json.dumps(args)}}, event)
         fresh = key and (self.actor, key) not in self.seen
         if key:
@@ -286,6 +293,8 @@ async def run_harness_case(store, case_id, roles, hooks, model, limits, finish):
         with store.transaction() as tx:
             key = uuid4().hex
             reserve(tx, case_id, key, tokens + cap)
+            if model.runtime_id == "dsh":
+                return key
             settle(tx, case_id, key, tokens + 20)
             tx.record(
                 case_id,
@@ -297,6 +306,20 @@ async def run_harness_case(store, case_id, roles, hooks, model, limits, finish):
                 simulated=True,
             )
 
+    def account(key, actor, incoming, outgoing, compact):
+        with store.transaction() as tx:
+            settle(tx, case_id, key, incoming + outgoing)
+            tx.record(
+                case_id,
+                kind="harness_request",
+                actor=actor,
+                compact=compact,
+                input_tokens=incoming,
+                output_tokens=outgoing,
+                simulated=False,
+            )
+
+    model.account = account
     tools = HarnessTools(store, case_id, roles, hooks, finish)
     with store.exclusive_execution(case_id), model:
         reason = "PROVIDER_ERROR"

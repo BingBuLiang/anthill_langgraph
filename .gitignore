@@ -115,3 +115,4 @@ before_anthill
 .anthill_runs
 public_revision
 trace_*/
+/.workspace/

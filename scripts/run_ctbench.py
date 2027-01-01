@@ -191,7 +191,7 @@ async def _diagnose(
     *, quotas=DEFAULT_QUOTAS, case_timeout_seconds=None, roles=None, provider_input_token_count=None,
 ) -> CaseRunResult:
     api_key = config.get("OPENAI_API_KEY")
-    native = getattr(args, "runtime", "anthill") == "dsh-mock"
+    native = getattr(args, "runtime", "anthill") in ("dsh-mock", "dsh")
     if not native and not api_key:
         raise ValueError("OPENAI_API_KEY is required for model diagnosis")
     base_url = config.get("OPENAI_BASE_URL")
@@ -206,7 +206,12 @@ async def _diagnose(
             observation_body_projection=False, observation_summary_projection=False)
     registered = roles or AgentRoleRegistry.from_package(workspace=workspace)
     roles = AgentRoleRegistry(
-        replace(registered.get(name), instructions=registered.get(name).instructions + _replay_guidance())
+        replace(registered.get(name), instructions=registered.get(name).instructions + _replay_guidance() + (
+            "\nUse exactly one tool per response. Keep investigating through tools. "
+            "Only yield via an accepted handoff, request, report or finish_diagnosis. "
+            "Use read_evidence before citing an evidence ID in a claim or hypothesis. "
+            "Use the original relative path without ./ for record_evidence."
+            if getattr(args, "runtime", None) == "dsh" else ""))
         for name in registered.ids()
     )
     context_limit = 1000000 if native else _positive_int(config, "ANTHILL_MODEL_CONTEXT_TOKENS", 0)
@@ -226,6 +231,11 @@ async def _diagnose(
     def backend(trace: DiagnosisTrace, roles: AgentRoleRegistry):
         if native:
             from anthill.infrastructure.agent_backends.harness import HarnessBackend
+            if args.runtime == "dsh":
+                if not api_key or (base_url or "").rstrip("/") != "https://api.deepseek.com":
+                    raise ValueError("Live DSH requires DeepSeek credentials")
+                from anthill.infrastructure.agent_backends.deepseek_live import LiveHarness
+                return LiveHarness(config.get("DSH_BIN") or "", api_key, args.run_dir)
             from anthill.ctbench.mock_q81 import Q81Model
             return HarnessBackend(config.get("DSH_BIN") or "", Q81Model(),
                                   args.run_dir / "dsh.jsonl" if args.archive_sdk else None)
@@ -391,7 +401,7 @@ async def run(
         except (DomainError, OSError, SQLiteError, ValueError) as exc:
             print(f"ctbench: topology export: {exc}", file=sys.stderr)
             return 2
-    if getattr(args, "runtime", "anthill") == "dsh-mock" and result.status != CaseStatus.COMPLETED:
+    if getattr(args, "runtime", "anthill") in ("dsh-mock", "dsh") and result.status != CaseStatus.COMPLETED:
         return 2
     return 2 if result.status is CaseStatus.FAILED or result.presentation_error else 0
 
@@ -412,7 +422,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="Keep private, redacted SDK HTTP samples in the fresh run directory")
     parser.add_argument("--no-case-call-limit", action="store_true",
                         help="Disable the call-count cap with verification_research=True.")
-    parser.add_argument("--runtime", choices=("anthill", "dsh-mock"), default="anthill")
+    parser.add_argument("--runtime", choices=("anthill", "dsh-mock", "dsh"), default="anthill")
     parser.add_argument("--model")
     parser.add_argument("--timeout", type=float, default=10)
     parser.add_argument("--probe", nargs=2, metavar=("DEVICE", "COMMAND"))
@@ -447,6 +457,8 @@ def _run_in_directory(
     *, case: CTBenchCase,
 ) -> int:
     directory = args.run_dir
+    if args.runtime == "dsh" and not directory:
+        directory = root / ".workspace" / (datetime.now().strftime("%Y%m%d-%H%M%S") + "-Q81")
     run_id = datetime.now().strftime("%Y%m%d-%H%M%S")
     if directory is None:
         directory = root / ".anthill/ctbench" / f"{run_id}-Q{case.question_number}"

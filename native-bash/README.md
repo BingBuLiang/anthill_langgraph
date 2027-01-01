@@ -106,3 +106,24 @@ wc -l "$TRACE"/*.jsonl
 [SDK 协议](https://github.com/deepseek-ai/deepseek-harness/tree/master/packages/sdk)没有直接注册 Python 工具的 RPC。isolated.yml 关闭 Host Shell、文件工具、会话日志贡献和插件清单上传。bridge.mjs 通过 Cordis tools.register 注册选定的 Anthill 工具，借用本地模拟服务的随机回调路径，接收当前脚本待执行的动作。Host 依据有效菜单、角色配置、授权和当前状态执行 dispatch。Bash 与文件操作沿用独立 Docker Worker。运行时本身是受信进程，不允许改用未审计插件或默认 profile。没有将 Host 文件工具暴露给模型。
 
 固定流程依次驱动真实独立 Session，在 HANDOFF、REQUEST、REPORT 成功后挂起，模拟模型以一次结束回复让 SDK 返回 idle。恢复时主动关闭旧进程并调用 resume_session。请求内逐字核对 read_evidence 原文及已交付版本，沿用 Host 的送达凭据与正式认知校验。仅测试单工具串行调用。探针与正式 Case 复用同一套 SDK 和领域工具适配。不要把此入口替换成付费端点。上面的 Q81 A、D 两组仍走原 Anthill Loop。
+
+## 真实 DeepSeek Flash 运行 Q81（会产生 API 费用）
+
+使用上述 Docker 镜像、Python SDK、Node 及 DSH_BIN。实验工作树默认读取相邻 anthill_delivery_contract 的 .env、public_revision 和已准备的 .anthill/public_run/q81.json 与 81/。可用 ANTHILL_BASE 指定该目录。两个终端都在实验工作树根目录执行，默认使用本机 18082 端口。原有 run_public_revision_mac.sh 保持不变。
+
+```bash
+# 终端一
+bash scripts/run_dsh_mac.sh --serve
+# 终端二
+QUESTION_TIMEOUT=3600 bash scripts/run_dsh_mac.sh 81
+```
+
+入口采用 --runtime dsh。Host 通过本地回调将官方 SDK 的 Messages 请求转发到 DeepSeek，固定 deepseek-flash、temperature 0、关闭 thinking、max_tokens 6000。仅支持单个工具串行执行。Host 使用题面与已授权设备初始化任务，intake 沿用空提案。各角色的调查决策由模型产生。成功交接后 Host 向 DSH 返回本地 Yield 结束当前轮，不额外请求模型。默认沿用原 .env 的 Case 调用次数设置，0 表示不设上限，按需使用 CTBENCH_CASE_CALL_LIMIT 设置正整数。真实请求包含模型可见的网络材料，服务端返回的缓存读取计入输入。
+
+每次运行保存在 .workspace/时间-Q81/。index.html 可按请求查看工具参数、回显与原始报文。sdk/ 中为实际发往 DeepSeek 的 JSON 请求体和收到的 SSE，不保存鉴权头。dsh.jsonl 保存事件、工具结果和用量，sessions/ 保存各实例的 DSH 会话。workspace/observations 是只读共享回显，inventory 与 skills 分别包含设备清单和技能索引。运行中 /workspace/work 在每实例独立限额卷内，正常退出时复制普通文件至 workspace/实例ID/work，跳过链接。未写入时目录为空。topology 目录在此模式下不主动投影，拓扑事实由领域工具维护。归档含网络正文，勿提交或外发。
+
+可以在运行途中手动刷新本地索引。
+
+```bash
+.venv/bin/python scripts/dsh_trace.py .workspace/<运行目录名>
+```

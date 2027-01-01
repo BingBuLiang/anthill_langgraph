@@ -16,10 +16,14 @@ from anthill.network.reads import ReadRequest
 
 
 class Workspace:
-    def __init__(self, case_id):
+    def __init__(self, case_id, directory=None):
         self.case_id = case_id
-        self.temp = TemporaryDirectory(prefix=".anthill-", dir=Path.home())
-        self.base = Path(self.temp.name)
+        self.temp = (
+            TemporaryDirectory(prefix=".anthill-", dir=Path.home()) if directory is None else None
+        )
+        self.base = Path(self.temp.name) if self.temp else directory
+        if not self.temp:
+            self.base.mkdir(mode=0o700)
         self.root = self.base / "observations"
         self.root.mkdir()
         for directory in ("inventory", "skills"):
@@ -34,7 +38,7 @@ class Workspace:
         from anthill.host.bash import Worker
 
         if actor not in self.workers:
-            self.workers[actor] = Worker(self)
+            self.workers[actor] = Worker(self, actor)
         return self.workers[actor]
 
     async def retire(self, rows):
@@ -191,12 +195,12 @@ class Workspace:
 
 
 @asynccontextmanager
-async def case_workspace(store, case_id, network, limits, initial):
+async def case_workspace(store, case_id, network, limits, initial, directory=None):
     options = limits.get("workspace", {})
     if not options.get("workspace_enabled"):
         yield None
         return
-    workspace = Workspace(case_id)
+    workspace = Workspace(case_id, directory)
     try:
         if initial:
             task = initial[0].task
@@ -220,4 +224,5 @@ async def case_workspace(store, case_id, network, limits, initial):
         yield workspace
     finally:
         await workspace.retire({})
-        workspace.temp.cleanup()
+        if workspace.temp:
+            workspace.temp.cleanup()

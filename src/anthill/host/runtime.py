@@ -37,7 +37,7 @@ async def run_diagnosis(
     trace, read_seconds, budget=None, recover=False, allow_model_raw_output=False, initial=None,
     max_concurrent_model_calls: int = 1,
 ):
-    native = getattr(model, "runtime_id", None) == "dsh-mock"
+    native = getattr(model, "runtime_id", None) in ("dsh-mock", "dsh")
     if native:
         if recover or not limits.get("workspace", {}).get("bash_enabled"):
             raise ContractViolation("DSH_REQUIRES_FRESH_WORKSPACE")
@@ -52,7 +52,7 @@ async def run_diagnosis(
             decision_inputs, allow_absent_content=getattr(model, "allows_absent_content", False),
         )
     from anthill.host.workspace import case_workspace
-    async with case_workspace(store, case_id, network, limits, initial) as workspace:
+    async with case_workspace(store, case_id, network, limits, initial, getattr(model, "workspace_dir", None)) as workspace:
         hooks = runtime_hooks(check_output=check_output, workspace=workspace,
             options=limits.get("workspace", {}),
             command_catalog=getattr(network, "command_catalog", None),
@@ -139,7 +139,7 @@ def recovery_state(store, case_id, execute):
 
 
 def check_recovery(task, policy, model, limits, devices):
-    if limits.get("runtime") == "dsh-mock":
+    if limits.get("runtime") in ("dsh-mock", "dsh"):
         raise ContractViolation("DSH_REQUIRES_FRESH_WORKSPACE")
 
     try:

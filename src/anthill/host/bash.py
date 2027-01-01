@@ -36,11 +36,11 @@ async def docker(*args, check=True):
 
 
 class Worker:
-    def __init__(self, workspace):
+    def __init__(self, workspace, actor=None):
         self.workspace = workspace
         self.name = "anthill-" + uuid4().hex
-        self.topology = workspace.base / self.name
-        self.topology.mkdir()
+        self.topology = workspace.base / (actor or self.name) / "topology"
+        self.topology.mkdir(parents=True, exist_ok=True)
         self.lock = asyncio.Lock()
         self.process = None
         self.volume = False
@@ -149,9 +149,35 @@ class Worker:
     async def close(self):
         await self.stop()
         if self.volume:
+            if not self.workspace.temp:
+                try:
+                    await asyncio.to_thread(self.archive_work)
+                except Exception as exc:
+                    (self.topology.parent / "archive-error.txt").write_text(type(exc).__name__)
             await docker("rm", "-f", self.name + "-hold", check=False)
             await docker("volume", "rm", self.name)
             self.volume = False
+
+    def archive_work(self):
+        # Copy regular files only. Never follow model-created links on the Host.
+        import subprocess
+        import tarfile
+        import tempfile
+
+        dest = self.topology.parent / "work"
+        dest.mkdir(mode=0o700)
+        with tempfile.TemporaryFile() as out:
+            subprocess.run(
+                ["docker", "cp", self.name + "-hold:/keep/.", "-"],
+                stdout=out,
+                timeout=30,
+                check=True,
+            )
+            out.seek(0)
+            with tarfile.open(fileobj=out) as archive:
+                archive.extractall(
+                    dest, members=(m for m in archive if m.isfile() or m.isdir()), filter="data"
+                )
 
 
 class BashInput(ToolInput):

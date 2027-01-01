@@ -63,9 +63,13 @@ class HarnessBackend:
             if path == key:
                 if not pending or pending[:2] != (body.get("name"), body.get("args")):
                     raise ContractViolation("UNEXPECTED_TOOL_CALLBACK")
+                if len(pending) == 4 and pending[3] != body["call_id"]:
+                    raise ContractViolation("UNEXPECTED_TOOL_ID")
                 prior = pending[2]
                 pending = None
                 output = await tools.invoke(**body, wire=prior)
+                if self.runtime_id == "dsh":
+                    self.log(actor, "tool", dict(**body, result=output))
                 return "application/json", json.dumps(output, ensure_ascii=False)
             if path != key + "/v1/messages" or pending:
                 raise ContractViolation("UNEXPECTED_MODEL_REQUEST")
@@ -80,6 +84,17 @@ class HarnessBackend:
             tokens = (len(wire) + 2) // 3
             if tokens + body["max_tokens"] > self.token_bound:
                 raise ContractViolation("DSH_REQUEST_TOO_LARGE")
+            if self.runtime_id == "dsh":
+                if tools.yielded:
+                    self.log(actor, "host_yield", {})
+                    return "text/event-stream", "".join(completion(self.sequence, "Yield", 0))
+                data, action = await self.forward(actor, body, compact, charge)
+                if action:
+                    name, args, call_id = action
+                    if name not in tools.menu:
+                        raise ContractViolation("UNAVAILABLE_TOOL")
+                    pending = (name, args, wire, call_id)
+                return "text/event-stream", data
             charge(actor, tokens, body["max_tokens"], compact)
             self.sequence += 1
             self.log(actor, "request", body)
@@ -131,9 +146,9 @@ class HarnessBackend:
 
         with HTTPServer(("127.0.0.1", 0), Handler) as server:
             endpoint = f"http://127.0.0.1:{server.server_port}{key}"
-            home = self.root / actor
+            home = getattr(self, "session_dir", self.root) / actor
             resume = home.exists()
-            home.mkdir(exist_ok=True)
+            home.mkdir(parents=True, exist_ok=True)
             sdk = DeepSeekHarness(
                 dsh_bin=str(self.launcher),
                 profile="sdk-minimal",
@@ -143,7 +158,7 @@ class HarnessBackend:
                 base_url=endpoint + "/v1",
                 api_key="offline-only",
                 max_tokens=6000,
-                request_timeout_seconds=20,
+                request_timeout_seconds=130 if self.runtime_id == "dsh" else 20,
                 env=dict(
                     HOME=str(home),
                     ANTHILL_MENU=json.dumps(list(tools.menu.values())),
