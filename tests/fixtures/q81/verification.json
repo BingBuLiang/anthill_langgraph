@@ -1,0 +1,398 @@
+{
+  "hypothesis": {
+    "mechanism": "Site2-Leaf-S-01-B and Site2-Leaf-S-02-B set `ospf network-type p2p` on the interfaces facing Site2-ServerLeaf-01-B / -02-B (GE1/0/2, GE1/0/3 of each Leaf-S-B), while the ServerLeaf-B peers keep the default broadcast network type on the same links (GE1/0/0, GE1/0/1 of each ServerLeaf-B; OSPF peer shows State=Init, DR=None, BDR=None, MTU=65535). The mismatched network type keeps the OSPF adjacencies in Init, so the ServerLeaf-B loopbacks 14.1.2.x and the ServerLeaf-B EVPN/BGP sessions (peers 14.1.1.1/14.1.1.2 via LoopBack0) never come up. Consequently Site2-BoardLeaf-01-B (and 02-B) never learn the vpn1 prefix 40.1.1.0/24 or 40.1.1.20/32 from the ServerLeaf-B EVPN IRB, keep only a static default 0.0.0.0/0 via 40.1.6.2 (Site2-FW-03 vpn1 VRRP VIP), while Site2-FW-03/FW-02 route 40.1.1.0/24 statically back to 40.1.6.1 (Site2-BoardLeaf-01-B VRRP VIP) — a Layer-3 loop, so 40.1.1.20 is unreachable from Site2-FW-03/FW-02 and from Site3.",
+    "fault_targets": [
+      "Site2-Leaf-S-01-B",
+      "Site2-Leaf-S-02-B",
+      "Site2-ServerLeaf-01-B",
+      "Site2-ServerLeaf-02-B"
+    ]
+  },
+  "request": "是否存在与 H2 无关的其它独立阻断（例如 Site3-FW-01 默认路由下一跳 172.148.1.1 ARP Incomplete、Site3-ServerLeaf-01 Vbdif40 误配 /16 导致 30.1.0.0/16、Site3 Intranet-LAN 的 OSPF_IF_CONFIG_ERROR、Site2 侧回程 30.1.4.0/24 等）。请分别核实它们是否影响 30.1.4.10 → 40.1.1.20 本业务。",
+  "ledger": [
+    {
+      "item_id": "L1525",
+      "device": "SITE2-SERVERLEAF-01-B",
+      "feature": "OSPF",
+      "status": "PENDING",
+      "refs": [],
+      "note": "",
+      "scope": {},
+      "context": "GE1/0/0 邻居 192.168.5.1 为 INIT。",
+      "question": "此邻接是否应达到 Full？是否影响当前或备用路径？",
+      "observation_refs": [
+        {
+          "observation_id": "O431",
+          "line_range": [
+            5,
+            7
+          ]
+        }
+      ]
+    },
+    {
+      "item_id": "L1528",
+      "device": "SITE2-SERVERLEAF-01-B",
+      "feature": "OSPF",
+      "status": "PENDING",
+      "refs": [],
+      "note": "",
+      "scope": {},
+      "context": "GE1/0/1 邻居 192.168.5.9 为 INIT。",
+      "question": "此邻接是否应达到 Full？是否影响当前或备用路径？",
+      "observation_refs": [
+        {
+          "observation_id": "O431",
+          "line_range": [
+            15,
+            17
+          ]
+        }
+      ]
+    },
+    {
+      "item_id": "L1526",
+      "device": "SITE2-SERVERLEAF-02-B",
+      "feature": "OSPF",
+      "status": "PENDING",
+      "refs": [],
+      "note": "",
+      "scope": {},
+      "context": "GE1/0/1 邻居 192.168.5.13 为 INIT。",
+      "question": "此邻接是否应达到 Full？是否影响当前或备用路径？",
+      "observation_refs": [
+        {
+          "observation_id": "O449",
+          "line_range": [
+            15,
+            17
+          ]
+        }
+      ]
+    },
+    {
+      "item_id": "L1527",
+      "device": "SITE2-SERVERLEAF-02-B",
+      "feature": "OSPF",
+      "status": "PENDING",
+      "refs": [],
+      "note": "",
+      "scope": {},
+      "context": "GE1/0/0 邻居 192.168.5.5 为 INIT。",
+      "question": "此邻接是否应达到 Full？是否影响当前或备用路径？",
+      "observation_refs": [
+        {
+          "observation_id": "O449",
+          "line_range": [
+            5,
+            7
+          ]
+        }
+      ]
+    },
+    {
+      "item_id": "L3357",
+      "device": "SITE2-LEAF-PC-02-B",
+      "feature": "L3",
+      "status": "PENDING",
+      "refs": [],
+      "note": "",
+      "scope": {
+        "src_ip": "30.1.4.10",
+        "dst_ip": "40.1.1.20"
+      },
+      "context": "原地址回程至 30.1.4.10 在 SITE2-LEAF-PC-02-B 未完成，unknown_owner 40.1.5.1。",
+      "question": "核对地址归属、路径、路由域及地址变换，缺少依据时补查。",
+      "observation_refs": [
+        {
+          "observation_id": "O375",
+          "line_range": [
+            9,
+            9
+          ]
+        }
+      ]
+    }
+  ],
+  "steps": 143,
+  "registrations": {
+    "103": [
+      "UNCHANGED",
+      [
+        "E203"
+      ]
+    ],
+    "104": [
+      "RECORDED",
+      [
+        "E207"
+      ]
+    ],
+    "105": [
+      "RECORDED",
+      [
+        "E208"
+      ]
+    ],
+    "107": [
+      "UNCHANGED",
+      [
+        "E204"
+      ]
+    ],
+    "109": [
+      "RECORDED",
+      [
+        "E209"
+      ]
+    ],
+    "110": [
+      "RECORDED",
+      [
+        "E210"
+      ]
+    ],
+    "111": [
+      "RECORDED",
+      [
+        "E211"
+      ]
+    ],
+    "112": [
+      "RECORDED",
+      [
+        "E212"
+      ]
+    ],
+    "113": [
+      "RECORDED",
+      [
+        "E213"
+      ]
+    ],
+    "114": [
+      "RECORDED",
+      [
+        "E214"
+      ]
+    ],
+    "115": [
+      "RECORDED",
+      [
+        "E215"
+      ]
+    ],
+    "116": [
+      "FAILED",
+      []
+    ],
+    "117": [
+      "RECORDED",
+      [
+        "E216"
+      ]
+    ],
+    "119": [
+      "RECORDED",
+      [
+        "E217"
+      ]
+    ],
+    "120": [
+      "RECORDED",
+      [
+        "E218"
+      ]
+    ],
+    "121": [
+      "RECORDED",
+      [
+        "E219"
+      ]
+    ],
+    "122": [
+      "RECORDED",
+      [
+        "E220"
+      ]
+    ],
+    "123": [
+      "RECORDED",
+      [
+        "E221"
+      ]
+    ],
+    "124": [
+      "RECORDED",
+      [
+        "E222"
+      ]
+    ],
+    "125": [
+      "RECORDED",
+      [
+        "E223"
+      ]
+    ],
+    "126": [
+      "RECORDED",
+      [
+        "E224"
+      ]
+    ],
+    "127": [
+      "RECORDED",
+      [
+        "E225"
+      ]
+    ],
+    "128": [
+      "FAILED",
+      []
+    ],
+    "129": [
+      "RECORDED",
+      [
+        "E226"
+      ]
+    ],
+    "130": [
+      "RECORDED",
+      [
+        "E227"
+      ]
+    ],
+    "132": [
+      "RECORDED",
+      [
+        "E228"
+      ]
+    ],
+    "133": [
+      "RECORDED",
+      [
+        "E229"
+      ]
+    ],
+    "134": [
+      "RECORDED",
+      [
+        "E230"
+      ]
+    ],
+    "135": [
+      "RECORDED",
+      [
+        "E231"
+      ]
+    ],
+    "136": [
+      "RECORDED",
+      [
+        "E232"
+      ]
+    ],
+    "138": [
+      "RECORDED",
+      [
+        "E233"
+      ]
+    ],
+    "140": [
+      "RECORDED",
+      [
+        "E234",
+        "E235"
+      ]
+    ],
+    "141": [
+      "RECORDED",
+      [
+        "E236",
+        "E237"
+      ]
+    ],
+    "142": [
+      "RECORDED",
+      [
+        "E238"
+      ]
+    ],
+    "143": [
+      "RECORDED",
+      [
+        "E239"
+      ]
+    ]
+  },
+  "entries": {
+    "E205": {
+      "observation_id": "O596",
+      "stream": "stdout",
+      "line_range": [
+        9,
+        14
+      ],
+      "command": "display ip routing-table vpn-instance vpn1",
+      "text": "        0.0.0.0/0   Static  60   0             RD  40.1.6.2                                 Vbdif8023\r\n       40.1.6.0/28  Direct  0    0             D   40.1.6.3                                 Vbdif8023\r\n       40.1.6.1/32  Direct  0    0             D   127.0.0.1                                Vbdif8023\r\n       40.1.6.3/32  Direct  0    0             D   127.0.0.1                                Vbdif8023\r\n      40.1.6.15/32  Direct  0    0             D   127.0.0.1                                Vbdif8023\r\n255.255.255.255/32  Direct  0    0             D   127.0.0.1                                InLoopBack0"
+    },
+    "E216": {
+      "observation_id": "O614",
+      "stream": "stdout",
+      "line_range": [
+        4,
+        8
+      ],
+      "command": "display ospf lsdb",
+      "text": "\r\nArea: 0.0.0.5\r\n----------------------------------------------------------------------------\r\n Type      LinkState ID    AdvRouter        Age    Len Sequence       Metric\r\n Router    14.1.2.1        14.1.2.1         762     60 80000019            1"
+    },
+    "E217": {
+      "observation_id": "O614",
+      "stream": "stdout",
+      "line_range": [
+        5,
+        8
+      ],
+      "command": "display ospf lsdb",
+      "text": "Area: 0.0.0.5\r\n----------------------------------------------------------------------------\r\n Type      LinkState ID    AdvRouter        Age    Len Sequence       Metric\r\n Router    14.1.2.1        14.1.2.1         762     60 80000019            1"
+    },
+    "E218": {
+      "observation_id": "O596",
+      "stream": "stdout",
+      "line_range": [
+        4,
+        9
+      ],
+      "command": "display ip routing-table vpn-instance vpn1",
+      "text": "Routing Table : vpn1\r\n         Destinations : 6        Routes : 6         \r\n\r\nDestination/Mask    Proto   Pre  Cost        Flags NextHop                                  Interface\r\n\r\n        0.0.0.0/0   Static  60   0             RD  40.1.6.2                                 Vbdif8023\r\n"
+    },
+    "E238": {
+      "observation_id": "O444",
+      "stream": "stdout",
+      "line_range": [
+        302,
+        306
+      ],
+      "command": "display current-configuration",
+      "text": "interface GE1/1/5\r\n shutdown\r\n#\r\ninterface GE1/1/6\r\n shutdown\r\n"
+    },
+    "E239": {
+      "observation_id": "O444",
+      "stream": "stdout",
+      "line_range": [
+        163,
+        168
+      ],
+      "command": "display current-configuration",
+      "text": "interface Vbdif10\r\n ip binding vpn-instance vpn1\r\n ip address 40.1.1.1 255.255.255.0\r\n mac-address 0000-00e0-0001\r\n vxlan anycast-gateway enable\r\n arp collect host enable\r\n"
+    }
+  },
+  "purposes": {
+    "E216": "Register ServerLeaf-01-B LSDB: only its own Router-LSA in area 0.0.0.5, no other routers' LSAs — adjacency never Full.",
+    "E217": "Reregister ServerLeaf-01-B LSDB area 0.0.0.5 with only its own Router-LSA (lines 5-8).",
+    "E218": "Register BoardLeaf-01-B vpn1 routing table: only 0.0.0.0/0 static via 40.1.6.2 plus 40.1.6.0/28 direct; no 40.1.1.0/24.",
+    "E238": "Register ServerLeaf-02-B Vbdif10 40.1.1.1/24 vpn1 anycast-gateway config (lines around 163-168) — need different file lines; check Vbdif10 first.",
+    "E239": "Register ServerLeaf-02-B Vbdif10 (vpn1) 40.1.1.1/24, mac-address 0000-00e0-0001, vxlan anycast-gateway enable — confirming 40.1.1.20's gateway."
+  },
+  "ospf_peer": "\r\n(M) Indicates MADJ neighbor\r\n\r\nOSPF Process 1 with Router ID 14.1.2.2\r\n Area 0.0.0.5 interface 192.168.5.6 (GE1/0/0)'s neighbors\r\n  Router ID: 14.1.1.1               Address : 192.168.5.5      \r\n  State    : Init                    Mode    : Nbr is Slave         Priority: 1\r\n  DR       : None               BDR     : None               MTU     : 65535\r\n  Dead timer due (in seconds) : 32\r\n  Retrans timer interval      : 5\r\n  Neighbor up time            : 00h00m00s\r\n  Neighbor up time stamp      : 0000-00-00 00:00:00\r\n  Authentication Sequence     : 0 \r\n\r\n Area 0.0.0.5 interface 192.168.5.14 (GE1/0/1)'s neighbors\r\n  Router ID: 14.1.1.2               Address : 192.168.5.13     \r\n  State    : Init                    Mode    : Nbr is Slave         Priority: 1\r\n  DR       : None               BDR     : None               MTU     : 65535\r\n  Dead timer due (in seconds) : 38\r\n  Retrans timer interval      : 5\r\n  Neighbor up time            : 00h00m00s\r\n  Neighbor up time stamp      : 0000-00-00 00:00:00\r\n  Authentication Sequence     : 0 "
+}

@@ -80,3 +80,14 @@ def test_no_exploration_prompt_during_delegation_or_finalization():
     tx.relations = lambda _: {}
     tx.execution = lambda _: ("gda", dict(phase=DiagnosisPhase.FINALIZING))
     assert turn(tools, tx, dict(name="bash")) is None
+
+
+def test_ledger_notice_prioritizes_active_questions_without_forcing_completion():
+    tools, tx = investigation()
+    tools.exploration_rounds = 7
+    tools.pending_questions = 4
+    notice = turn(tools, tx, dict(name="bash", outcome="EXECUTED"))
+    assert "4 ledger questions" in notice and "INVESTIGATING" in notice
+    tools.pending_questions = 0
+    tools.exploration_rounds = 15
+    assert "update_ledger" not in turn(tools, tx, dict(name="bash", outcome="EXECUTED"))

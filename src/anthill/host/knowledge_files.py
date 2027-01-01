@@ -1,6 +1,7 @@
 """Read-only evidence spans and task-scoped E-C-H views, never delivery receipts."""
 
 import json
+import re
 
 from anthill.contracts.errors import DomainError
 from anthill.evidence.anchors import capture_for
@@ -12,6 +13,49 @@ from anthill.host.shared_files import SharedFiles, observation_paths, table_line
 from anthill.reasoning.graph import load_task_graph
 from anthill.topology.query import source_lookup
 from anthill.topology.versions import topology_id, topology_ref, topology_version
+
+
+def evidence_review(entries, ref, purpose, total_lines):
+    """Describe excerpt boundaries, never infer whether a proposition is true."""
+    row = entries[ref]
+    first, last = row["line_range"]
+    review = {}
+    guidance = []
+    overlaps = {}
+    for other, entry in entries.items():
+        if other == ref or entry["observation_id"] != row["observation_id"]:
+            continue
+        left, right = entry["line_range"]
+        if entry["stream"] == row["stream"] and left <= last and right >= first:
+            overlaps[other] = [max(left, first), min(right, last)]
+    if overlaps:
+        review["overlaps"] = overlaps
+        guidance.append("Reuse matching evidence. Shared lines are not independent support.")
+
+    if row["command"].startswith("display ip routing-table") and row["stream"] == "stdout":
+        if first > 1 or last < total_lines:
+            review["missing_ranges"] = [
+                [a, b] for a, b in ((1, first - 1), (last + 1, total_lines)) if a <= b
+            ]
+            guidance.append(
+                "Ranges outside this excerpt may be covered elsewhere. "
+                "Verify the full table, scope and totals before inferring absence."
+            )
+
+    if row["command"] == "display current-configuration" and purpose and row["text"]:
+        # Compare interface labels and the address part of CIDRs (VRP uses dotted masks).
+        labels = re.findall(
+            r"(?<![\w.-])(?:(?:Vbdif|Vlanif|GE|Eth-Trunk|LoopBack)\d+(?:[/.]\d+)*"
+            r"|(?:\d+\.){3}\d+(?=/\d+))", purpose, re.I,
+        )
+        tokens = {t.casefold() for t in row["text"].split()}
+        missing = sorted({label for label in labels if label.casefold() not in tokens})
+        if missing:
+            review["unmatched_literals"] = missing
+            guidance.append("These purpose literals are missing here. Check object and line range.")
+    if guidance:
+        review["guidance"] = " ".join(guidance)
+    return review
 
 
 def evidence_index(tx, workspace):
@@ -234,6 +278,7 @@ class KnowledgeFiles:
             body = evidence_body(tx, self.workspace.case_id, ref)
             rows[ref] = dict(entry, text=body["text"] if body else None)
         self.evidence.publish("evidence.json", evidence_json(dict(data, evidence=rows)))
+        return rows
 
     def refresh_graph(self, tx, actor):
         case = self.workspace.case_id

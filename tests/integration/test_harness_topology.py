@@ -810,3 +810,47 @@ async def test_q81_vpn_capture_query_and_evidence_recovery(tmp_path, monkeypatch
         assert [r["source"] for r in page["rows"]] == ["EXAMPLE"]
     layer = json.loads((tmp_path / "work/topology/l3.json").read_text())
     assert {r["device"] for r in layer["vrfs"]["vpn4"]["routes"]} == {"EXAMPLE"}
+
+
+async def test_q81_verification_notices_and_ledger_are_advisory(tmp_path, monkeypatch):
+    from anthill.host.harness import HarnessTools
+
+    data = json.loads((Path(__file__).parents[1] / "fixtures/q81/verification.json").read_text())
+    device = "SITE2-SERVERLEAF-02-B"
+    responses = []
+    invoke = HarnessTools.invoke
+
+    async def capture(tools, calls, ordinal, wire):
+        result = await invoke(tools, calls, ordinal, wire)
+        responses.append((tools.role, result, tools.reminder))
+        return result
+
+    monkeypatch.setattr(HarnessTools, "invoke", capture)
+    actions = {
+        GDA: [
+            ("update_ledger", dict(updates=[dict(device=device, status="PENDING")])),
+            ("update_hypothesis", dict(hypotheses=[dict(
+                mechanism=data["hypothesis"]["mechanism"], fault_targets=[device],
+            )])),
+            ("request", dict(receiver=HVA, hypothesis="H1@1", instruction=data["request"])),
+        ],
+        HVA: [
+            ("record_evidence", dict(
+                path=f"{device}/display_ospf_peer.txt", line_ranges=[span],
+            ))
+            for span in [[5, 7], [6, 7], [8, 9], [10, 11], [15, 17], [18, 19], [20, 21], [22, 22]]
+        ],
+    }
+    store, reads = await run(tmp_path, {device: {"display ospf peer": data["ospf_peer"]}}, actions)
+    assert not reads
+    with store.transaction(write=False) as tx:
+        questions = [
+            r for r in tx.ledger_entries(CASE, "T0")
+            if r.get("feature") == "OSPF" and r.get("question")
+        ]
+    assert len(questions) == 2 and all(r["status"] == "PENDING" for r in questions)
+    assert set(responses[1][1]["ledger_candidates"]["H1@1"]) == {r["item_id"] for r in questions}
+    assert responses[4][1]["span_review"]["E2"]["overlaps"] == {"E1": [6, 7]}
+    assert responses[4][1]["missing_originals"] == ["E2"]
+    assert all(not notice for _, _, notice in responses[:-1])
+    assert responses[-1][0] == HVA and "8 new spans" in responses[-1][2]

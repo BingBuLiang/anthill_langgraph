@@ -8,7 +8,8 @@ from uuid import uuid4
 from anthill.context.feedback import STALL_ROUNDS
 from anthill.context.messages import message_view, project_message, system_view
 from anthill.contracts.errors import ContractViolation
-from anthill.evidence.sources import evidence_coordinates
+from anthill.evidence.anchors import capture_for
+from anthill.evidence.sources import evidence_coordinates, evidence_source
 from anthill.host.budget import BudgetResource
 from anthill.host.cognition_refs import public_refs
 from anthill.host.dispatch import complete_external, dispatch
@@ -23,6 +24,7 @@ from anthill.host.history import (
     source_revision,
 )
 from anthill.host.instances import Agent
+from anthill.host.knowledge_files import evidence_review
 from anthill.host.legacy_contract import NO_PROGRESS_LIMIT, lookup_key, recovery_progress
 from anthill.host.scoping import HANDOFF_ATTEMPTS, handoff_offer, scoping_reminder
 from anthill.host.time_budget import DiagnosisPhase
@@ -40,7 +42,8 @@ def assignment(task, role, messages, initial, brief=None):
                 "Explain the reported symptoms and identify their configuration-level causes. "
                 "Use the handoff, logical topology, ledger and existing evidence as needed to identify what the service depends on. "
                 "Once a mechanism is testable, create a hypothesis and request HVA verification. "
-                "Do this before widening the search. "
+                "Delegate one hypothesis version per request. Include only checks that could "
+                "change its verdict or coverage. Investigate independent faults yourself. "
                 "Meanwhile investigate relevant alternatives, dependencies and masked faults. "
                 "Check coverage against the reported problem before finishing."
             ),
@@ -69,7 +72,8 @@ def assignment(task, role, messages, initial, brief=None):
         goal = (
             "Independently test only the hypothesis version in the active REQUEST. "
             "Seek supporting and contradicting evidence, REPORT the verdict and gaps. "
-            "Use INFORM for unrelated anomalies."
+            "Even if the request includes extra tasks, keep only necessary dependencies and "
+            "counterchecks. Use INFORM for unrelated anomalies."
         )
     else:
         raise ContractViolation("UNKNOWN_ASSIGNMENT")
@@ -89,6 +93,18 @@ def _written_rows(tx, case, event):
             if row := rows.get(key):
                 pins[f"{key}@{topology_version(row)}"] = row
     return pins or None
+
+
+def ledger_candidates(entries, hypothesis):
+    """Suggest open questions by device and feature without changing their status."""
+    devices = {name.upper() for name in hypothesis.fault_targets}
+    features = set(re.findall(r"[A-Z][A-Z0-9_-]*", hypothesis.mechanism.upper()))
+    return [
+        row["item_id"] for row in entries
+        if row["status"] in {"PENDING", "INVESTIGATING", "UNRESOLVED"}
+        and row.get("question") and row["device"].upper() in devices
+        and row["feature"] in features
+    ]
 
 
 def ledger_json(entries, symptoms, graph, topology):
@@ -140,6 +156,7 @@ class HarnessTools:
         self.seen = set()
         self.stalled = {}
         self.written = {}
+        self.pending_questions = 0
 
     def sync_ledger(self, tx):
         sync = self.hooks.get("sync_ledger")
@@ -158,6 +175,10 @@ class HarnessTools:
         topology = self.hooks.get("topology_files") if "query_topology" in self.menu else None
         self.ledger_path.write_text(ledger_json(entries, symptoms, graph, topology))
         self.ledger_path.chmod(0o644)
+        self.pending_questions = sum(
+            1 for row in entries if row.get("question") and row["status"] == "PENDING"
+        )
+        return entries
 
     def prepare(self, role):
         self.role = role
@@ -175,6 +196,7 @@ class HarnessTools:
             self.events = []
             self.yielded = False
             self.exploration_rounds = 0
+            self.new_spans = 0
             self.previous = []
             for seq, e in tx.pending(self.case, self.actor):
                 if "message_id" not in e:
@@ -216,6 +238,7 @@ class HarnessTools:
                 and auth(tx, self.case, self.actor, "menu", f["name"])
             }
             self.ledger_path = None
+            self.pending_questions = 0
             self.sync_ledger(tx)
             if ("workspace" in self.hooks and {"update_ledger", "bash"} <= self.menu.keys()
                     and self.actor == tx.execution(self.case)[0]):
@@ -289,6 +312,10 @@ class HarnessTools:
                 self.publish_ledger(tx, graph)
                 task["business_view"] = "Optional private notes in /workspace/work/business.md."
                 task["diagnostic_ledger"] = "/workspace/ledger/ledger.json"
+                task["ledger_review"] = (
+                    "Use update_ledger for relevant questions as work starts or a REPORT arrives. "
+                    "Pending verification is INVESTIGATING. Check the evidence before closing."
+                )
             if contract.excluded_fault_targets:
                 task["excluded_fault_targets"] = sorted(contract.excluded_fault_targets)
             if self.initial:
@@ -566,9 +593,10 @@ class HarnessTools:
                         files.refresh_index(tx)
                 if fresh or name in {"query_topology", "trace_path", "update_ledger"}:
                     self.sync_ledger(tx)
+            entries = {}
             if knowledge := self.hooks.get("knowledge_files"):
                 if event["outcome"] == "EXECUTED" and name in {"record_evidence", "read_cli"}:
-                    knowledge.refresh_evidence(tx)
+                    entries = knowledge.refresh_evidence(tx)
                 if event["outcome"] in {"EXECUTED", "ACCEPTED"} and name in {
                     "update_claim", "update_hypothesis", "retract_relation", "request", "report",
                     "record_topology", "correct_topology", "handoff",
@@ -586,6 +614,18 @@ class HarnessTools:
                     item["ref"] for item in feedback["evidence_refs"] if not received(item["ref"])
                 ]
                 feedback = dict(feedback, missing_originals=missing)
+                reviews = {}
+                for item in feedback["evidence_refs"]:
+                    ref = item["ref"]
+                    if ref not in entries:
+                        continue
+                    source, span = evidence_source(tx, self.case, ref)
+                    total = capture_for(source, span).total_lines
+                    review = evidence_review(entries, ref, args.get("purpose"), total)
+                    if review:
+                        reviews[ref] = review
+                if reviews:
+                    feedback["span_review"] = reviews
                 if missing:
                     feedback["next_step"] = (
                         "Read each missing original with read_evidence(evidence_id=...). "
@@ -608,8 +648,8 @@ class HarnessTools:
             ):
                 graph = load_task_graph(tx, self.case, self.actor)
                 hypothesis = name == "update_hypothesis"
-                if hypothesis and self.ledger_path and feedback["status"] == "UPDATED":
-                    self.publish_ledger(tx, graph)
+                ledger = self.publish_ledger(tx, graph) if hypothesis and self.ledger_path else []
+                candidates = {}
                 field = "hypotheses" if hypothesis else "claims"
                 ids = graph.communication_ids()
                 receipt = []
@@ -623,6 +663,15 @@ class HarnessTools:
                         raise ContractViolation("VERSION_MISMATCH")
                     statements[ref] = row.mechanism if hypothesis else row.statement
                     receipt.append(key + "@" + version)
+                    if ledger and (items := ledger_candidates(ledger, row)):
+                        candidates[ref] = items
+                if candidates:
+                    feedback = dict(
+                        feedback, ledger_candidates=candidates,
+                        ledger_guidance="Check these device and feature matches in ledger.json. "
+                        "Use update_ledger for relevant work in progress (INVESTIGATING). "
+                        "A hypothesis or request alone cannot close an item.",
+                    )
                 if statements:
                     # Keep the original first-row preview and show every version in a batch.
                     feedback = dict(feedback, statement=next(iter(statements.values())))
@@ -642,6 +691,8 @@ class HarnessTools:
             )
             if self.role == GENERAL:
                 self.diagnosis_feedback(tx, event, last)
+            elif self.role == VERIFIER:
+                self.verification_feedback(event, last)
 
         correction = {}
         if self.initial and not self.yielded:
@@ -698,10 +749,41 @@ class HarnessTools:
             if rounds == 8
             else "Check whether earlier results already answer the question. Reserve calls for verification and closure."
         )
+        if self.pending_questions:
+            focus += (
+                f" {self.pending_questions} ledger questions are PENDING. Use update_ledger "
+                "to mark only those actively under review as INVESTIGATING."
+            )
         self.reminder = (
             f"{budget}Review findings after {rounds} rounds of exploration. {focus} "
             "If a mechanism is testable, create or revise the hypothesis and request independent verification. "
             "Otherwise identify the key uncertainty and how the next check could change your assessment."
+        )
+
+    def verification_feedback(self, event, last):
+        """Review verification separately from the execution stall counter."""
+        if event["name"] in {"update_claim", "report"}:
+            self.diagnosis_advanced |= recovery_progress(event)
+        if event["name"] == "record_evidence" and event["outcome"] == "EXECUTED":
+            self.new_spans += len((event.get("runtime_facts") or {}).get("created_refs", ()))
+        if not last:
+            return
+        if self.diagnosis_advanced or self.yielded:
+            self.exploration_rounds = self.new_spans = 0
+            return
+        self.exploration_rounds += 1
+        rounds = self.exploration_rounds
+        if rounds != 8 and rounds % 16:
+            return
+        spans = (
+            f"{self.new_spans} new spans may overlap. Check their scope before citing. "
+            if self.new_spans else ""
+        )
+        self.reminder = (
+            f"Review the assigned hypothesis after {rounds} rounds without a Claim change. "
+            f"{spans}Use update_claim for supported findings or a valid counterexample. "
+            "If ready, report the verdict, coverage and gaps. Otherwise identify the missing "
+            "condition that could change the verdict. Send independent leads via INFORM."
         )
 
     def progress_feedback(self, name, args, event, last):
