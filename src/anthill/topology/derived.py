@@ -11,6 +11,7 @@ from anthill.topology.expansion import (
     lldp_links,
     vlan_graph,
 )
+from anthill.topology.expansion.inputs import snapshot
 from anthill.topology.expansion.layer2 import Link
 from anthill.topology.versions import topology_version
 
@@ -53,15 +54,19 @@ def format_logical_refs(value):
 
 class LogicalTopology:
     def __init__(self, outputs, gaps, *, gaps_by_device=None):
-        self.outputs = tuple(outputs)
+        original = tuple(outputs)
+        self.conflicts = []
+        valid = set(snapshot(original, gaps=self.conflicts))
+        self.outputs = tuple(o for o in original if o in valid)
         self.gaps = gaps
         self.gaps_by_device = gaps_by_device or {}
         self._vlans = {}
-        self.version = input_version(self.outputs)
+        self.inputs = original
+        self.version = input_version(original)
 
     @cached_property
     def paths(self):
-        return PathExplorer(self.outputs)
+        return PathExplorer(self.outputs, gaps=self.conflicts)
 
     @cached_property
     def functions(self):
@@ -111,14 +116,15 @@ class LogicalSelection:
             return
         self.outputs = tuple(o for o in snapshot.outputs if o.device in devices)
         self.gaps = sum(snapshot.gaps_by_device.get(d, 0) for d in devices)
-        self.version = input_version(snapshot.outputs, devices)
+        self.version = input_version(snapshot.inputs, devices)
 
     @cached_property
     def links(self):
         if self.devices is None:
             return self.snapshot.links
         return tuple(
-            link for link in self.snapshot.links
+            link
+            for link in self.snapshot.links
             if link.left[0] in self.devices and link.right[0] in self.devices
         )
 
@@ -138,6 +144,16 @@ class LogicalSelection:
         if self.devices is None:
             return graph
         return graph.subgraph(n for n in graph if n[0] in self.devices)
+
+    def route_gaps(self, *, evidence=False, devices=None):
+        paths = self.snapshot.paths
+        gaps = list(paths.gaps)
+        if evidence:
+            # Evaluate the same auxiliary inputs regardless of prior cached queries.
+            _ = paths.evidence
+            gaps.extend(paths.evidence_gaps)
+        selected = self.devices if devices is None else devices
+        return [g for g in gaps if selected is None or g["device"] in selected]
 
     def routes(self, address):
         graph = self.snapshot.paths.routes(address)
@@ -190,7 +206,14 @@ class LogicalSelection:
                 r for r in self.rows(query) if not query.relation or r["relation"] == query.relation
             )
         selected = list(islice(rows, query.limit + 1))
+        gaps = []
+        if hasattr(query, "destination") or query.layer == "l3":
+            node = getattr(query, "node", None)
+            gaps = self.route_gaps(
+                evidence=hasattr(query, "destination"), devices={node} if node else None
+            )
         return dict(
+            **({"gaps": gaps} if gaps else {}),
             snapshot=self.version,
             devices=len({o.device for o in self.outputs}),
             captures=len(self.outputs),

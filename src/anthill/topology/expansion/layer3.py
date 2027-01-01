@@ -7,9 +7,9 @@ from ipaddress import IPv4Address, IPv4Interface
 
 import networkx as nx
 
-from .inputs import CONFIGS, CliOutput, configured_ipv4, interfaces, port, snapshot
+from .inputs import CONFIGS, CliOutput, configured_ipv4, interfaces, parse_gap, port, snapshot
 from .protocols import vrrp_states
-from .routes import Route, longest_match, parse_routes
+from .routes import Route, RouteCountMismatch, longest_match, parse_routes
 
 
 def _addresses(output, vrf):
@@ -90,18 +90,58 @@ def route_graph(
     Supply one installed table per device/VRF in a single addressing domain.
     Unique IP ownership is only a candidate, not proof of forwarding or physical adjacency.
     """
-    target = IPv4Address(destination)
-    graph = nx.MultiDiGraph(destination=destination, vrf=vrf)
+    owners, tables, _ = route_inputs(snapshot(outputs), vrf)
+    return build_route_graph(destination, vrf, owners, tables)
+
+
+def route_inputs(outputs, vrf, gaps=None):
+    """Keep address and route parsing independent, one complete capture at a time."""
     owners = defaultdict(lambda: defaultdict(set))
     tables = {}
-    for output in snapshot(outputs):
-        for ip, interface, refs in _addresses(output, vrf):
-            owners[ip][output.device, interface].update(refs)
-        rows = parse_routes(output, vrf)
+    invalid = set()
+    for output in outputs:
+        try:
+            addresses = list(_addresses(output, vrf))
+        except ValueError:
+            if gaps is None:
+                raise
+            gaps.append(parse_gap(output, "address", "address_parse_failed"))
+        else:
+            for ip, interface, refs in addresses:
+                owners[ip][output.device, interface].update(refs)
+        try:
+            rows = parse_routes(output, vrf)
+        except ValueError as error:
+            if gaps is None:
+                raise
+            if isinstance(error, RouteCountMismatch):
+                gaps.append(
+                    dict(
+                        parse_gap(output, "route", "entry_count_mismatch"),
+                        expected=error.expected,
+                        parsed=error.parsed,
+                    )
+                )
+            else:
+                gaps.append(parse_gap(output, "route", "route_parse_failed"))
+            invalid.add(output.device)
+            continue
         if rows:
             if output.device in tables:
-                raise ValueError(f"Multiple route tables for {output.device}/{vrf}")
+                if gaps is None:
+                    raise ValueError(f"Multiple route tables for {output.device}/{vrf}")
+                gaps.append(parse_gap(output, "route", "multiple_tables"))
+                invalid.add(output.device)
             tables[output.device] = rows
+    for device in invalid:
+        tables.pop(device, None)
+    return owners, tables, invalid
+
+
+def build_route_graph(destination, vrf, owners, tables, *, incomplete=False):
+    """Resolve validated tables without requiring ARP or MAC observations."""
+    target = IPv4Address(destination)
+    graph = nx.MultiDiGraph(destination=destination, vrf=vrf)
     for device, routes in tables.items():
         graph.add_node(device, terminals=[], route_observation=routes[0].refs[0][0])
         terminals = graph.nodes[device]["terminals"]
@@ -118,7 +158,10 @@ def route_graph(
                 interface=path[-1].interface,
                 refs=refs,
             )
-            candidates = owners[address]
+            candidates = owners.get(address, {})
+            if incomplete and status in {"connected", "next_hop"}:
+                # A known peer remains a candidate, never a proven unique owner.
+                data["ownership"] = "address_resolution_incomplete"
             if status in {"connected", "next_hop"} and len(candidates) == 1:
                 (peer, incoming), sources = next(iter(candidates.items()))
                 if peer != device:
@@ -128,6 +171,8 @@ def route_graph(
                     )
                     continue
                 status = "local" if status == "connected" else "self_next_hop"
+            elif incomplete and status in {"connected", "next_hop"} and not candidates:
+                status = "address_resolution_incomplete"
             elif status in {"connected", "next_hop"} and candidates:
                 status = "ambiguous_owner"
             elif status == "next_hop":

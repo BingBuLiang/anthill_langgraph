@@ -1,31 +1,48 @@
 """Branch-preserving IPv4 route queries over one immutable selection of CLI observations."""
 
 from collections.abc import Iterable, Iterator
+from functools import cached_property
 from ipaddress import IPv4Address
 
 from .evidence import ForwardingEvidence
 from .inputs import CliOutput, snapshot
-from .layer3 import _addresses, route_graph
+from .layer3 import build_route_graph, route_inputs
 
 
 class PathExplorer:
     """Reuse destination projections within one snapshot and VRF. No NAT is inferred."""
 
-    def __init__(self, outputs: Iterable[CliOutput], vrf: str = "default"):
+    def __init__(self, outputs: Iterable[CliOutput], vrf: str = "default", *, gaps=None):
         self._outputs = tuple(snapshot(outputs))
         self._vrf = vrf
-        self.evidence = ForwardingEvidence(self._outputs)
-        self._owners = {}
         self._graphs = {}
-        for output in self._outputs:
-            for ip, interface, refs in _addresses(output, vrf):
-                owners = self._owners.setdefault(str(ip), {})
-                owners.setdefault((output.device, interface), set()).update(refs)
+        self.gaps = [] if gaps is None else list(gaps)
+        self.evidence_gaps = [] if gaps is not None else None
+        self._owners, self._tables, self.invalid = route_inputs(
+            self._outputs, vrf, self.gaps if gaps is not None else None
+        )
+        for gap in self.gaps:
+            if gap["component"] == "route":
+                self.invalid.add(gap["device"])
+                self._tables.pop(gap["device"], None)
+        self.incomplete = any(g["component"] == "address" for g in self.gaps)
+        if gaps is None:
+            _ = self.evidence  # Preserve eager validation for strict callers.
+
+    @cached_property
+    def evidence(self):
+        return ForwardingEvidence(self._outputs, gaps=self.evidence_gaps)
+
+    def owner_devices(self, ip):
+        """Candidates for display only, including ambiguous owners."""
+        return {d for d, _ in self._owners.get(IPv4Address(ip), {})}
 
     def routes(self, ip):
         """Shared read-only candidate graph for one IPv4 destination."""
         if ip not in self._graphs:
-            self._graphs[ip] = route_graph(self._outputs, ip, self._vrf)
+            self._graphs[ip] = build_route_graph(
+                ip, self._vrf, self._owners, self._tables, incomplete=self.incomplete
+            )
         return self._graphs[ip]
 
     def trace(self, source: str, destination: str, *, expand=None) -> Iterator[dict]:
@@ -37,7 +54,7 @@ class PathExplorer:
         An absent or out-of-scope source is undisclosed to scoped callers.
         """
         source, destination = str(IPv4Address(source)), str(IPv4Address(destination))
-        starts = self._owners.get(source, {})
+        starts = self._owners.get(IPv4Address(source), {})
         if expand is not None and not any(d in expand for d, _ in starts):
             yield dict(devices=[], hops=[], status="unknown_source", candidates=[], refs=[])
             return
@@ -52,7 +69,7 @@ class PathExplorer:
             )
             return
         start = next(iter(starts))[0]
-        targets = self._owners.get(destination, {})
+        targets = self._owners.get(IPv4Address(destination), {})
         end = next(iter(targets))[0] if len(targets) == 1 else None
         forward, reverse = self.routes(destination), self.routes(source)
         stack = [([start], [])]
@@ -68,19 +85,26 @@ class PathExplorer:
                 ],
                 return_gaps=[h["device"] for h in hops if "no_match" in h["reverse"]["statuses"]],
             )
+            if self.incomplete:
+                branch["ownership"] = "address_resolution_incomplete"
             if expand is not None and node not in expand:
                 yield dict(branch, status="outside_scope")
                 continue
             if node == end:
                 yield dict(
-                    branch, status="target", target_refs=sorted(next(iter(targets.values())))
+                    branch,
+                    status="address_resolution_incomplete" if self.incomplete else "target",
+                    target_refs=sorted(next(iter(targets.values()))),
                 )
                 continue
             if node in devices[:-1]:
                 yield dict(branch, status="loop")
                 continue
             if node not in forward or "terminals" not in forward.nodes[node]:
-                yield dict(branch, status="missing_table")
+                yield dict(
+                    branch,
+                    status="route_table_unusable" if node in self.invalid else "missing_table",
+                )
                 continue
             for stop in forward.nodes[node]["terminals"]:
                 terminal = dict(stop, observation=forward.nodes[node]["route_observation"])
@@ -104,11 +128,11 @@ class PathExplorer:
                     )
                 stack.append((devices + [peer], hops + [hop]))
 
-    @staticmethod
-    def _return_lookup(graph, node):
+    def _return_lookup(self, graph, node):
         """Keep parallel return routes, including any unresolved sibling."""
         if node not in graph or "terminals" not in graph.nodes[node]:
-            return {"statuses": ["missing_table"], "refs": []}
+            status = "route_table_unusable" if node in self.invalid else "missing_table"
+            return {"statuses": [status], "refs": []}
         rows = graph.nodes[node]["terminals"]
         statuses = {r["status"] for r in rows}
         refs = {ref for r in rows for ref in r.get("refs", ())}

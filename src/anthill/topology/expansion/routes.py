@@ -7,6 +7,13 @@ from ipaddress import IPv4Address, IPv4Network
 from .inputs import CliOutput, Ref, port
 
 
+class RouteCountMismatch(ValueError):
+    def __init__(self, observation_id, expected, parsed):
+        super().__init__(f"Incomplete route table {observation_id}")
+        self.expected = expected
+        self.parsed = parsed
+
+
 @dataclass(frozen=True)
 class Route:
     prefix: IPv4Network
@@ -116,5 +123,5 @@ def parse_routes(output: CliOutput, vrf: str) -> list[Route]:
         refs = (ref,) if dest else (first, ref)
         result.append(Route(prefix, protocol, IPv4Address(via) if via else None, port(iface), refs))
     if count is not None and count != len(result):
-        raise ValueError(f"Incomplete route table {output.observation_id}")
+        raise RouteCountMismatch(output.observation_id, count, len(result))
     return result

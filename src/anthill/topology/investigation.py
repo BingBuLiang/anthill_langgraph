@@ -118,7 +118,19 @@ def _access(view, source, scope, emit):
         if o.device == source and o.command == "ip addr":
             for line, ref in o.lines():
                 if line.startswith("link/ether "):
-                    macs[mac_address(line.split()[1])] = ref
+                    try:
+                        macs[mac_address(line.split()[1])] = ref
+                    except ValueError:
+                        emit(
+                            source,
+                            "VLAN",
+                            "invalid_mac",
+                            scope,
+                            "源 MAC 地址解析未完成。",
+                            "核对源接口的硬件地址。",
+                            [ref],
+                        )
+                        return
     if len(macs) != 1:
         if macs:
             emit(
@@ -133,7 +145,20 @@ def _access(view, source, scope, emit):
         return
     learned = defaultdict(dict)
     for o in view.outputs:
-        for row in learnings(o):
+        try:
+            rows = list(learnings(o))
+        except ValueError:
+            emit(
+                o.device,
+                "VLAN",
+                "learning_parse",
+                scope,
+                "MAC 表解析未完成。",
+                "核对原始 MAC 表完整性。",
+                [],
+            )
+            continue
+        for row in rows:
             if row.mac in macs:
                 learned[row.vlan][row.device] = row.ref
     if not learned:
@@ -147,7 +172,18 @@ def _access(view, source, scope, emit):
             list(macs.values()),
         )
     for vlan, devices in learned.items():
-        _vlan(view, vlan, scope, emit, devices, list(macs.values()))
+        try:
+            _vlan(view, vlan, scope, emit, devices, list(macs.values()))
+        except ValueError:
+            emit(
+                source,
+                "VLAN",
+                ("parse", vlan),
+                scope,
+                f"VLAN {vlan} 解析未完成。",
+                "核对接入 VLAN 与二层邻接。",
+                list(macs.values()),
+            )
 
 
 def _vlan(view, vlan, scope, emit, devices=None, extra=()):
@@ -238,12 +274,46 @@ def questions(view, symptom, flow=None, vlans=(), addresses=()):
     anchor = next((d for d in names if d in symptom.upper()), names[0])
     scope = {}
     try:
-        _adjacencies(view.functions, emit)
+        functions = view.functions
+        _adjacencies(functions, emit)
+    except ValueError:
+        functions = None
+        emit(
+            anchor, "TOPOLOGY", "functions", {}, "功能依赖解析未完成。", "核对配置与协议状态。", []
+        )
+    try:
         for vlan in sorted(set(vlans).union(symptom_vlans(symptom))):
-            _vlan(view, vlan, {}, emit)
+            try:
+                _vlan(view, vlan, {}, emit)
+            except ValueError:
+                emit(
+                    anchor,
+                    "VLAN",
+                    ("parse", vlan),
+                    {},
+                    f"VLAN {vlan} 解析未完成。",
+                    "核对 VLAN 与二层邻接观测。",
+                    [],
+                )
         _lookups(view, addresses, tables, emit)
-        owners = list(address_rows(view.outputs))
-        flow = flow or symptom_flow(symptom, owners)
+        owners = []
+        for output in view.outputs:
+            try:
+                rows = list(address_rows([output]))
+            except ValueError:
+                emit(
+                    output.device,
+                    "L3",
+                    "address",
+                    {},
+                    "接口地址解析未完成。",
+                    "核对接口地址与路由域。",
+                    [],
+                )
+                continue
+            owners.extend(rows)
+        if not flow and not view.snapshot.paths.incomplete:
+            flow = symptom_flow(symptom, owners)
         if not flow:
             if pair := endpoints(symptom):
                 emit(
@@ -259,6 +329,22 @@ def questions(view, symptom, flow=None, vlans=(), addresses=()):
         anchor = next((r["device"] for ip in flow for r in owners if r["address"] == ip), anchor)
         src, dst = flow
         scope = dict(src_ip=src, dst_ip=dst)
+        if (
+            anchor in view.snapshot.paths.invalid
+            and not view.snapshot.paths.owner_devices(dst)
+            and view.snapshot.paths.owner_devices(src) == {anchor}
+            and not view.snapshot.paths.incomplete
+        ):
+            emit(
+                anchor,
+                "L3",
+                "route",
+                scope,
+                "去程起点路由表解析未完成，回程起点地址归属未知。",
+                "核对起点路由表与目的地址归属。",
+                [],
+            )
+            return items
         for reverse, (a, b) in enumerate(((src, dst), (dst, src))):
             direction = "原地址回程" if reverse else "去程"
             for index, branch in enumerate(islice(view.trace(a, b), 9)):
@@ -313,7 +399,9 @@ def questions(view, symptom, flow=None, vlans=(), addresses=()):
                             terminal.get("via"),
                         ),
                         scope,
-                        f"{direction}至 {b} 在 {devices[-1]} 未完成，{status}{via}。",
+                        f"{direction}至 {b} 在 {devices[-1]} "
+                        + ("路由表解析未完成" if status == "route_table_unusable" else "未完成")
+                        + f"，{status}{via}。",
                         "核对地址归属、路径、路由域及地址变换，缺少依据时补查。",
                         refs,
                     )
@@ -338,8 +426,10 @@ def questions(view, symptom, flow=None, vlans=(), addresses=()):
                         )
                     if reverse:
                         continue
+                    if functions is None:
+                        continue
                     _functions(
-                        view.functions,
+                        functions,
                         h["device"],
                         port(prev["peer_interface"]),
                         port(h["interface"]),

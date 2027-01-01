@@ -58,15 +58,46 @@ def interfaces(output: CliOutput):
         yield name, scope, refs, body
 
 
-def snapshot(outputs):
+def parse_gap(output, component, reason):
+    return dict(
+        status="UNRESOLVED",
+        device=output.device,
+        observation_id=output.observation_id,
+        command=output.command,
+        component=component,
+        reason=reason,
+    )
+
+
+def snapshot(outputs, *, gaps=None):
     """Coalesce replayed observations. Never resolve conflicting versions by arrival order."""
-    seen = {}
+    groups = {}
     for output in outputs:
         key = output.device, output.command, output.vrf
-        if key in seen and seen[key] != output:
+        groups.setdefault(key, set()).add(output)
+    selected = []
+    for key, rows in sorted(groups.items()):
+        if len(rows) == 1:
+            selected.extend(rows)
+        elif gaps is None:
             raise ValueError(f"Select one observation for {key}")
-        seen[key] = output
-    return (seen[key] for key in sorted(seen))
+        else:
+            command = key[1]
+            component = "snapshot"
+            if command in {"display ip routing-table", "show ip route", "ip route"}:
+                component = "route"
+            elif command in CONFIGS or command in {
+                "ip addr",
+                "display ip interface brief",
+                "show ip interface brief",
+                "display vrrp verbose",
+            }:
+                component = "address"
+            gaps.extend(
+                parse_gap(o, component, "conflicting_versions")
+                for o in sorted(rows, key=lambda o: o.observation_id)
+            )
+    return iter(selected)
 
 
 def configured_ipv4(line: str):

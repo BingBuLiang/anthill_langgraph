@@ -4,7 +4,7 @@ import re
 from collections import defaultdict
 from collections.abc import Iterable
 
-from .inputs import CliOutput, snapshot
+from .inputs import CliOutput, parse_gap, snapshot
 from .neighbors import (
     FDB_COMMANDS,
     Learning,
@@ -20,28 +20,50 @@ from .protocols import vrrp_groups
 class ForwardingEvidence:
     """Indexes for a single snapshot. A learning on another switch is not a local egress."""
 
-    def __init__(self, outputs: Iterable[CliOutput]):
+    def __init__(self, outputs: Iterable[CliOutput], *, gaps=None):
         self.arp: dict[tuple[str, str, str], list[Neighbor]] = defaultdict(list)
         self.fdb: dict[tuple[str, int, str], list[Learning]] = defaultdict(list)
         self._tables = defaultdict(set)
         self._mac_tables = defaultdict(set)
         self._masters = defaultdict(list)
         for output in snapshot(outputs):
+            # Validate the whole capture (including trailer counts) before indexing any row.
+            try:
+                arp = list(neighbors(output))
+                mac = list(learnings(output))
+                groups = (
+                    list(vrrp_groups(output)) if output.command == "display vrrp verbose" else []
+                )
+                for *_, vm in groups:
+                    if vm:
+                        mac_address(vm[0])
+            except ValueError:
+                if gaps is None:
+                    raise
+                component = (
+                    "mac"
+                    if output.command in FDB_COMMANDS
+                    else "vrrp"
+                    if output.command == "display vrrp verbose"
+                    else "arp"
+                )
+                gaps.append(parse_gap(output, component, "unusable_table"))
+                continue
             if output.command in {"display arp", "display arp all", "show ip arp"}:
                 self._tables[output.device, arp_scope(output), ""].add(output.observation_id)
             elif output.command.startswith("ip neigh"):
                 dev = re.search(r"\bdev (\S+)", output.command)
                 key = output.device, output.vrf, dev[1] if dev else ""
                 self._tables[key].add(output.observation_id)
-            for entry in neighbors(output):
+            for entry in arp:
                 self.arp[entry.device, entry.vrf, entry.ip].append(entry)
                 self._tables[entry.device, entry.vrf, entry.interface].add(entry.ref[0])
             if output.command in FDB_COMMANDS:
                 self._mac_tables[output.device].add(output.observation_id)
-            for row in learnings(output):
+            for row in mac:
                 self.fdb[row.device, row.vlan, row.mac].append(row)
             if output.command == "display vrrp verbose":
-                for name, _, ip, role, refs, vm in vrrp_groups(output):
+                for name, _, ip, role, refs, vm in groups:
                     if role.lower() == "master":
                         self._masters[output.vrf, ip].append((output.device, name, refs, vm))
 
