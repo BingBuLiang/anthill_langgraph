@@ -1,10 +1,13 @@
 """Offline, no shell or provider traffic."""
 
+import json
 from hashlib import sha256
 
 import pytest
 
+from anthill.evidence.raw_outputs import RawOutputError
 from anthill.host.bash_receipts import bash_windows
+from anthill.host.knowledge_files import KnowledgeFiles
 from anthill.host.workspace import Workspace
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from tests.archive_fixture import archive_case
@@ -218,3 +221,59 @@ def test_filename_prefix_cannot_turn_literal_text_into_a_numbered_match(dynamic)
     assert not check(f"{PATH}:2:literal\n")
     assert not check(f"{PATH}:3:other\n")
     assert check(f"{PATH}:2:2:literal\n")[0]["text"] == "2:literal\n"
+
+
+async def test_evidence_receipts_are_bound_to_content_and_snapshot(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "case.db")
+    record, call, *_ = archive_case(store, CASE)
+    record(command="ip addr", data=TEXT.encode())
+    await call("record_evidence", observation_id="O1", line_ranges=[[1, 3]])
+    workspace = Workspace(CASE, tmp_path / "view")
+    files = KnowledgeFiles(workspace)
+    path = workspace.base / "evidence/evidence.json"
+
+    def publish():
+        with store.transaction() as tx:
+            files.refresh_evidence(tx)
+        return path.read_bytes()
+
+    def check(output, data, *, truncated=False, **facts):
+        result = dict(
+            status="COMPLETED", exit_code=0, output=output, truncated=truncated,
+            timed_out=False, snapshot_id=workspace.version,
+        )
+        defaults = dict(
+            stdout=sha256(output.encode()).hexdigest(), stderr=sha256(b"").hexdigest(),
+            accessed=["/workspace/evidence/evidence.json"], evidence_digest=sha256(data).hexdigest(),
+        )
+        with store.transaction() as tx:
+            return bash_windows(workspace, tx, result, defaults | facts)
+
+    data = publish()
+    row = data.split(b"\n")[1].decode()
+    (body,) = check(row, data)
+    assert body["material_ref"] == "E1" and body["text"] == TEXT
+    assert check(TEXT + "\n", data) == [body]
+    assert not check(row, data, accessed=[])
+    assert not check(row, data, truncated=True)
+    assert not check(row, data, stderr="error")
+    assert not check(row, data, evidence_digest="stale")
+    assert not check(row[:-1], data)
+    assert not check(row.replace("O1", "O2"), data)
+    assert not check(TEXT.replace("\r", ""), data)
+    assert not check(path.with_name("evidence_index.json").read_text(), data)
+
+    record("O2", command="ip addr", data=TEXT.encode())
+    assert not check(row, data)
+    await call("record_evidence", observation_id="O2", line_ranges=[[1, 3]])
+    new = publish()
+    assert not check(TEXT, new)
+    assert not check(row, new)
+    assert [b["material_ref"] for b in check(new.decode(), new)] == ["E1", "E2"]
+
+    def unavailable(*args, **kwargs):
+        raise RawOutputError("RAW_OUTPUT_MISSING")
+
+    monkeypatch.setattr(type(store.raw_outputs(CASE)), "read_capture", unavailable)
+    assert not check(new.decode(), new)
+    assert all(row["text"] is None for row in json.loads(publish())["evidence"].values())

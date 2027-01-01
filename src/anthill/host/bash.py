@@ -51,11 +51,15 @@ class Worker:
         # Desktop bind mounts can briefly expose the replaced inode or ENOENT.
         # Check only Host-owned files, never retry the Agent's command.
         root = self.topology.parent
-        checks = "".join(
-            f"{sha256((root / name).read_bytes()).hexdigest()}  /workspace/{name}\n"
-            for name in ("evidence/evidence.json", "cognition/graph.json", "cognition/graph.md")
+        digests = {
+            name: sha256((root / name).read_bytes()).hexdigest()
+            for name in (
+                "evidence/evidence.json", "evidence/evidence_index.json",
+                "cognition/graph.json", "cognition/graph.md",
+            )
             if (root / name).is_file()
-        )
+        }
+        checks = "".join(f"{digest}  /workspace/{name}\n" for name, digest in digests.items())
         if checks and checks != self.knowledge_version:
             await docker(
                 "exec",
@@ -68,6 +72,7 @@ class Worker:
                 checks,
             )
             self.knowledge_version = checks
+        return digests.get("evidence/evidence.json")
 
     async def start(self):
         # Pin a bounded local tmpfs across worker crashes. The holder runs only sleep,
@@ -156,7 +161,7 @@ class Worker:
             try:
                 if self.process is None:
                     await self.start()
-                await self.sync_knowledge()
+                digest = await self.sync_knowledge()
                 async with asyncio.timeout(timeout_ms / 1000 + 6):
                     self.process.stdin.write(json.dumps(request).encode() + b"\n")
                     await self.process.stdin.drain()
@@ -165,7 +170,7 @@ class Worker:
                         raise RuntimeError("Invalid Docker worker response")
                     if snapshot != self.workspace.version:
                         raise RuntimeError("Workspace updated during execution")
-                    return dict(result, snapshot_id=snapshot)
+                    return dict(result, snapshot_id=snapshot, evidence_digest=digest)
             except (asyncio.CancelledError, TimeoutError, ValueError, RuntimeError, OSError):
                 await self.stop()
                 raise
@@ -257,6 +262,7 @@ class BashTool:
                 key: value[key]
                 for key in ("stdout", "stderr", "nonempty", "duration_ms", "signal", "aborted")
             }
+            facts["evidence_digest"] = value.get("evidence_digest")
             return feedback, dict(facts, scan_scope="unknown", accessed=value.get("accessed"))
 
         return perform, commit

@@ -1,11 +1,13 @@
 """Match acknowledged SDK output to original bytes. No command or shell syntax input."""
 
+import json
 import re
 from hashlib import sha256
 from io import BytesIO
 
 from anthill.evidence.anchors import window_ref
 from anthill.evidence.raw_outputs import MAX_CAPTURE_BYTES, RawOutputError
+from anthill.host.knowledge_files import evidence_body, evidence_line
 
 
 def _grep_labels(index, paths):
@@ -140,6 +142,38 @@ def _match(workspace, paths, output):
     return matches
 
 
+def _evidence_windows(workspace, tx, output, digest):
+    data = (workspace.base / "evidence/evidence.json").read_bytes()
+    if sha256(data).hexdigest() != digest:
+        return []
+    doc = json.loads(data)
+    if doc["snapshot_id"] != workspace.version:
+        return []
+    shown = {line.removesuffix(b",") for line in output.split(b"\n")}
+    records = []
+    plain = []
+    for ref, entry in doc["evidence"].items():
+        if not entry["text"]:
+            continue
+        if evidence_line(ref, entry).encode() in shown:
+            records.append(ref)
+        # jq -r appends one newline. Never strip whitespace from the original.
+        raw = entry["text"].encode()
+        if output in (raw, raw + b"\n"):
+            plain.append(ref)
+    if not records and len(plain) == 1:
+        records = plain
+    windows = []
+    for ref in records:
+        body = evidence_body(tx, workspace.case_id, ref)
+        entry = doc["evidence"][ref]
+        if body and all(entry[k] == body[k] for k in (
+            "evidence_id", "observation_id", "device", "command", "stream", "line_range", "text"
+        )):
+            windows.append(body)
+    return windows
+
+
 def bash_windows(workspace, tx, result, facts):
     """Called only after exact tool-result acknowledgement in a paired SDK request."""
     if (
@@ -162,10 +196,14 @@ def bash_windows(workspace, tx, result, facts):
     if not snapshot or snapshot != workspace.version:
         return []
     try:
-        matches = _match(workspace, paths, output)
-        if not matches:
-            return []
         windows = []
+        marker = "/workspace/evidence/evidence.json"
+        if marker in paths:
+            windows = _evidence_windows(workspace, tx, output, facts.get("evidence_digest"))
+            paths = [path for path in paths if path != marker]
+        matches = _match(workspace, paths, output) if paths else []
+        if not matches:
+            return windows
         captures = {}
         with tx.savepoint():
             for path, first, last, left, right in matches:

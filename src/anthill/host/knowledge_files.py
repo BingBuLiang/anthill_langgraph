@@ -1,10 +1,10 @@
-"""Read-only evidence locators and task-scoped E-C-H views, never delivery receipts."""
+"""Read-only evidence spans and task-scoped E-C-H views, never delivery receipts."""
 
 import json
 
 from anthill.contracts.errors import DomainError
 from anthill.evidence.anchors import capture_for
-from anthill.evidence.sources import evidence_metadata, evidence_source
+from anthill.evidence.sources import evidence_coordinates, evidence_metadata, evidence_source
 from anthill.host.history import formal_reports, formal_request
 from anthill.host.instances import ROOT_TASK, root_task_actor
 from anthill.host.report_authority import current_reports
@@ -39,14 +39,36 @@ def evidence_index(tx, workspace):
     return dict(revision=len(entries), snapshot_id=workspace.version, evidence=entries)
 
 
+def evidence_body(tx, case, ref):
+    """Always resolve the registered capture, including superseded observations."""
+    try:
+        source, span, raw, left, right = evidence_coordinates(tx, case, ref)
+        capture = tx.raw_outputs(case).read_capture(
+            raw.digest, raw.captured_bytes, account=lambda _: None
+        )
+        if not 0 <= left < right <= len(capture):
+            return None
+        return dict(
+            evidence_metadata(source, span), material_ref=ref, start_byte=left,
+            end_byte=right, byte_range=[left, right], text=capture[left:right].decode(),
+        )
+    except (DomainError, KeyError, UnicodeError):
+        return None
+
+
+def _compact(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def evidence_line(ref, entry):
+    return f"{_compact(ref)}:{_compact(entry)}"
+
+
 def evidence_json(data):
-    """Keep the JSON mapping and make each locator independently searchable with grep."""
+    """Keep the JSON mapping and make each span independently searchable with grep."""
 
-    def compact(value):
-        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-
-    header = compact({k: v for k, v in data.items() if k != "evidence"})
-    rows = (f"{compact(ref)}:{compact(row)}" for ref, row in data["evidence"].items())
+    header = _compact({k: v for k, v in data.items() if k != "evidence"})
+    rows = (evidence_line(ref, row) for ref, row in data["evidence"].items())
     return (header[:-1] + ',"evidence":{\n' + ",\n".join(rows) + "\n}}").encode()
 
 
@@ -204,7 +226,12 @@ class KnowledgeFiles:
         self.workspace.sync(tx)
         data = evidence_index(tx, self.workspace)
         self.entries = data["evidence"]
-        self.evidence.publish("evidence.json", evidence_json(data))
+        self.evidence.publish("evidence_index.json", evidence_json(data))
+        rows = {}
+        for ref, entry in self.entries.items():
+            body = evidence_body(tx, self.workspace.case_id, ref)
+            rows[ref] = dict(entry, text=body["text"] if body else None)
+        self.evidence.publish("evidence.json", evidence_json(dict(data, evidence=rows)))
 
     def refresh_graph(self, tx, actor):
         case = self.workspace.case_id

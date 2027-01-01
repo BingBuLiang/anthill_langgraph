@@ -207,10 +207,10 @@ class HarnessTools:
             if knowledge and {"bash", "read_evidence"} <= self.menu.keys():
                 knowledge.attach(tx, self.actor)
                 task["evidence_index"] = (
-                    "/workspace/evidence/evidence.json lists one evidence locator per line. "
-                    "Use grep to find a device, command or evidence ID. "
-                    "Paths are relative to observations. "
-                    "A locator is not evidence of the contents. Use read_evidence for exact lines."
+                    "Search /workspace/evidence/evidence.json with grep first for one full span per line. "
+                    "Inspect the complete record or its unique exact text (jq -r '.evidence[\"E1\"].text') before citing it. "
+                    "evidence_index.json only lists locators. Paths are relative to observations. "
+                    "Use read_evidence if the original is missing, ambiguous or truncated."
                 )
                 if graph is not None:
                     task["cognition_files"] = (
@@ -329,7 +329,7 @@ class HarnessTools:
                             refs.append(ref)
                             bodies.append(body)
                             basis["presentation"]["resident"].append([
-                                body["observation_id"], "stdout", body["start_byte"],
+                                body["observation_id"], body.get("stream", "stdout"), body["start_byte"],
                                 body["end_byte"], ref,
                             ])
                     continue

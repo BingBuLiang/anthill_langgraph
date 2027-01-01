@@ -15,6 +15,7 @@ from anthill.ctbench.session import CTBenchEnvironment, CTBenchSession
 from anthill.entrypoints.application import VerificationCaseApplication
 from anthill.entrypoints.input import StartDiagnosisCommand
 from anthill.host.budget import BudgetResource
+from anthill.host.grounding import received_content
 from anthill.host.history import material_delivered
 from anthill.host.policy import HostPolicy
 from anthill.host.topology_view import TopologyView
@@ -44,7 +45,7 @@ class Offline(HarnessBackend):
         actions = self.actions[tools.role] if isinstance(self.actions, dict) else self.actions
         task = json.loads(prompt)
         assert "/workspace/evidence/evidence.json" in task["evidence_index"]
-        assert "one evidence locator per line" in task["evidence_index"]
+        assert "evidence_index.json" in task["evidence_index"]
         assert ("cognition_files" in task) == (tools.role != SCOPING)
         if tools.role == SCOPING:
             assert "Hand off confirmed IDs immediately" in task["assignment"]
@@ -172,6 +173,7 @@ async def test_live_refresh(tmp_path, monkeypatch):
         tmp_path, captures, [read(VRRP), record, lookup, read(VRRP), lookup], live=True
     )
     evidence = json.loads((tmp_path / "work/evidence/evidence.json").read_text())["evidence"]
+    assert evidence["E1"]["text"] == "".join(MASTER.splitlines(keepends=True)[:2])
     assert evidence["E1"]["observation_id"] == "O1" and evidence["E1"]["path"] is None
     assert len(reads) == 2
     with store.transaction() as tx:
@@ -237,11 +239,17 @@ async def test_case_files_shared_across_handoff_and_verification(tmp_path):
     store, _ = await run(tmp_path, captures, actions, root=SCOPING)
     root = tmp_path / "work"
     evidence = root / "evidence/evidence.json"
-    assert "Example device version" not in evidence.read_text()
+    index = evidence.with_name("evidence_index.json")
+    assert "Example device version" not in index.read_text()
+    full = json.loads(evidence.read_text())
+    assert full["evidence"]["E1"].pop("text") == "Example device version\n"
+    assert full == json.loads(index.read_text())
     entry = json.loads(evidence.read_text())["evidence"]["E1"]
     assert entry["path"] == "EXAMPLE/display_version.txt" and entry["registered_by"] == "A2"
     assert not (root / "A1/cognition").exists()
     for actor in ("A1", "A2", "A3"):
+        assert (root / actor / "evidence/evidence_index.json").samefile(index)
+        assert not index.stat().st_mode & 0o222
         assert (root / actor / "evidence/evidence.json").samefile(evidence)
         assert not evidence.stat().st_mode & 0o222
     for actor in ("A2", "A3"):
@@ -498,7 +506,7 @@ async def test_shared_file_reads_do_not_deliver_sources():
         return "bash", dict(purpose="Inspect the shared files.", command=command)
 
     inspect = bash(
-        "set -e; cat ../evidence/evidence.json ../cognition/graph.md; "
+        "set -e; cat ../evidence/evidence_index.json ../cognition/graph.md; "
         "if echo bad >> ../evidence/evidence.json; then exit 10; fi; "
         "if echo bad >> ../cognition/graph.json; then exit 11; fi; echo checked"
     )
@@ -533,3 +541,30 @@ async def test_shared_file_reads_do_not_deliver_sources():
             assert "H1@1" not in results[0]["output"]
             assert all("H1@1" in r["output"] and "E1" in r["output"] for r in results[1:])
             assert "E1" not in material_delivered(tx, CASE, "A2")
+
+
+@pytest.mark.skipif(not os.getenv("TEST_NATIVE_BASH"), reason="requires isolated Docker image")
+async def test_shared_span_requires_personal_delivery():
+    def bash(command):
+        return "bash", dict(purpose="Check original VRRP lines.", command=command)
+
+    actions = {
+        GDA: [
+            ("record_evidence", dict(path="EXAMPLE/display_vrrp_verbose.txt", line_ranges=[[1, 3]])),
+            bash("grep E1 ../evidence/evidence.json"),
+            ("update_hypothesis", dict(hypotheses=[dict(mechanism="A VRRP fault.", sources=["E1"])])),
+            ("request", dict(receiver=HVA, hypothesis="H1")),
+        ],
+        HVA: [
+            bash("jq -r '.evidence[\"E1\"].text' ../evidence/evidence.json"),
+            ("update_claim", dict(claims=[dict(statement="VRRP Master", sources=["E1"])])),
+            query(layer="functional"),
+        ],
+    }
+    with TemporaryDirectory(dir=Path.home()) as directory:
+        store, _ = await run(Path(directory), {"EXAMPLE": {VRRP: MASTER}}, actions)
+        with store.transaction() as tx:
+            for actor in ("A1", "A2"):
+                assert received_content(tx, CASE, actor)("E1")
+            assert any(e.get("name") == "update_claim" and e.get("outcome") == "EXECUTED"
+                       for e in tx.diagnosis_events(CASE))

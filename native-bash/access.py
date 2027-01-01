@@ -6,7 +6,7 @@ import os
 import struct
 import sys
 
-# Linux inotify.h. Watch device directories, never private work files.
+# Linux inotify.h. Watch authorized source directories, never private work files.
 ACCESS, OVERFLOW, IGNORED, DIRECTORY = 1, 0x4000, 0x8000, 0x40000000
 
 
@@ -22,6 +22,13 @@ def collect():
             if wd < 0:
                 return None
             devices[wd] = entry.name
+    # Watch the directory so atomic replacements do not invalidate the watch.
+    evidence = "/workspace/evidence"
+    if os.path.isdir(evidence):
+        wd = libc.inotify_add_watch(fd, os.fsencode(evidence), ACCESS)
+        if wd < 0:
+            return None
+        devices[wd] = evidence
     print("ready", flush=True)
     sys.stdin.readline()
     paths = set()
@@ -39,6 +46,8 @@ def collect():
             if mask & (OVERFLOW | IGNORED) or wd not in devices:
                 return None
             if name and not mask & DIRECTORY:
+                if devices[wd] == evidence and name != b"evidence.json":
+                    continue
                 paths.add(devices[wd] + "/" + os.fsdecode(name))
                 if len(paths) > 64:
                     return None
