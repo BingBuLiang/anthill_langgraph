@@ -275,10 +275,6 @@ class EvidenceAccess:
         stamp = archive.archive_stamp(raw.digest, raw.captured_bytes)
         facts = {"observation_id": oid, "stream": span.stream, "_archive_digest": raw.digest,
                  "start_byte": start, "end_byte": end}
-        if (self.visible.covers(oid, raw, [(start, end)], stamp)
-                and archive.archive_stamp(raw.digest, raw.captured_bytes) == stamp):
-            return (ReadFeedback(status="UNCHANGED", **locator, message="完整原文仍在当前上下文。"),
-                    {"reuse_ranges": [facts]})
         cost = new_bytes(tx, case_id, actor, oid, raw, (start, end))
         quotas = {BudgetResource.EVIDENCE_ACCESS: 1,
                   BudgetResource.ARCHIVE_SCAN_BYTES: raw.captured_bytes}
@@ -388,6 +384,8 @@ class ObservationSegment(StrictModel):
 
 
 class ReadObservationFeedback(ToolFeedback):
+    device: str | None = None
+    command: str | None = None
     observation_id: str | None = None
     command_status: str | None = None
     collected_at: str | None = None
@@ -403,7 +401,7 @@ class ReadObservationTool:
 
     name = "read_observation"
     description = (
-        "Read captured output from one authorized observation. Line numbers start at 1 and include both endpoints. "
+        "Return captured text in segments, including on rereads. Line numbers start at 1 and include both endpoints. "
         "Use the read parameters from search_observations or specify ranges directly.\n"
         'Single range:\n{"observation_id":"O1","line_range":[10,20]}\n'
         'Multiple ranges:\n{"observation_id":"O1","line_range":[[10,20],[35,40]]}'
@@ -430,7 +428,7 @@ class ReadObservationTool:
 
 
 class ObservationReadCapability:
-    """Case-bound reader. visible must confirm all ranges in the next model input."""
+    """Read the requested lines even when they were delivered on a previous turn."""
 
     def __init__(self, tx, case_id, actor, *, store, allow_text, visible=None):
         self.tx, self.case_id, self.actor = tx, case_id, actor
@@ -477,14 +475,8 @@ class ObservationReadCapability:
         bounds = [archive.line_range(raw.digest, raw.captured_bytes, first, last,
                                     index_digest=raw.index_digest, total_lines=raw.total_lines)
                   for first, last in merged]
-        if (merged and self.visible and self.visible.covers(oid, raw, bounds, stamp)
-                and archive.archive_stamp(raw.digest, raw.captured_bytes) == stamp):
-            return (ReadObservationFeedback(status="UNCHANGED", observation_id=oid,
-                line_ranges=merged, message="These lines remain fully visible; no new content was read."),
-                {"reuse_ranges": [{"observation_id": oid, "_archive_digest": raw.digest,
-                                   "stream": "stdout", "start_byte": start, "end_byte": end}
-                                  for start, end in bounds]})
-        base = dict(observation_id=oid, command_status=row.status.value,
+        base = dict(observation_id=oid, device=row.device, command=row.command,
+                    command_status=row.status.value,
                     collected_at=row.collected_at.isoformat(), total_lines=raw.total_lines,
                     truncated=truncated, note=" ".join(notes) or None)
         if not merged:

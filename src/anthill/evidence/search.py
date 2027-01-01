@@ -158,25 +158,6 @@ class SearchAccess:
             pattern = re2.compile(request.query.encode(), options=options)
         except re2.error:
             return _failure("query", "Use a valid RE2 pattern or set regex=false.")
-        sources = [
-            {"observation_id": oid, "stream": "stdout", "blob_digest": ref.digest,
-             "archive_revision": sha256(dumps(self.store.raw_outputs(case_id).archive_stamp(
-                 ref.digest, ref.captured_bytes)).encode()).hexdigest()}
-            for oid, _, ref in captures
-        ]
-        previous = self.visible.search(request, sources) if self.visible else None
-        if previous is not None and all(
-            sha256(dumps(self.store.raw_outputs(case_id).archive_stamp(
-                ref.digest, ref.captured_bytes)).encode()).hexdigest() == source["archive_revision"]
-            for (_, _, ref), source in zip(captures, sources, strict=True)
-        ):
-            feedback, ranges = previous
-            return (SearchObservationsFeedback(status="UNCHANGED",
-                matches=[{k: v for k, v in hit.items() if k != "text"}
-                         for hit in feedback["matches"]],
-                next_page=feedback.get("next_page"), truncated=feedback.get("truncated"),
-                note=feedback.get("note"), message="This search page remains visible; no new content was read."),
-                {"reuse_ranges": ranges, "search_sources": sources})
         lease = f"archive:{actor}:{uuid4().hex}"
         total = sum(ref.captured_bytes for _, _, ref in captures)
         try:

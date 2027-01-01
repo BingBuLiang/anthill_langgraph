@@ -127,7 +127,7 @@ class ReadCliTool:
     name = "read_cli"
     description = (
         "Execute a permitted read-only CLI command on a device and save its observation. "
-        "Output is limited to the first 50 complete lines; use read_observation for more. "
+        "Preview up to 50 complete lines (8 KiB). Use search_observations or read_observation for more. "
         "Failed, empty, or truncated output does not establish absence."
     )
     input_model = ReadCliInput
@@ -211,7 +211,7 @@ class ReadCliCapability:
             epochs = current_epochs(tx, case_id)
             if epochs.config_epoch and epochs.state_epoch:
                 snapshot = epochs.model_dump()
-                reused = self._reuse(tx, request, case, snapshot, instance["turn"])
+                reused = self._reuse(tx, request, case, snapshot)
                 if reused is not None:
                     feedback, facts = reused
                     if not attribution(tx, feedback.observation_id):
@@ -223,7 +223,7 @@ class ReadCliCapability:
                         def publish_shared(fresh, completed, error):
                             if (completed and not error and fresh.get(case_id) == case
                                     and current_epochs(fresh, case_id).model_dump() == snapshot):
-                                reused = self._reuse(fresh, request, case, snapshot, instance["turn"])
+                                reused = self._reuse(fresh, request, case, snapshot)
                                 if reused and attribution(fresh, reused[0].observation_id):
                                     return reused
                             return ReadCliFeedback(status="FAILED", errors=[CliFeedbackError(
@@ -279,7 +279,7 @@ class ReadCliCapability:
 
         return run, commit
 
-    def _reuse(self, tx, request, case, snapshot, turn):
+    def _reuse(self, tx, request, case, snapshot):
         """Only reuse an authorized, successful acquisition from this exact static snapshot."""
         case_id = self.case_id
         candidates = {o.observation_id: o for o in tx.observations(case_id)
@@ -300,25 +300,6 @@ class ReadCliCapability:
                 stamp = archive.archive_stamp(raw.digest, raw.captured_bytes)
                 if list(stamp) != facts["_archive_stamp"]:
                     return None
-                end = facts.get("end_byte")
-                same_batch = event.get("turn") == turn and event.get("actor") == self.actor
-                if end and (same_batch or self.visible and self.visible.covers(
-                        oid, raw, [(0, end)], stamp)):
-                    if archive.archive_stamp(raw.digest, raw.captured_bytes) != stamp:
-                        return None
-                    location = "本批次已有该回显" if same_batch else "首屏原文仍在当前上下文"
-                    feedback = ReadCliFeedback(**{
-                        **event["feedback"], "text": None, "status": "UNCHANGED",
-                        "message": (f"静态快照已采集，复用 {oid}。{location}。"
-                                    "可用 read_observation 查看其他行。"),
-                    })
-                    reuse = {"observation_id": oid, "_archive_digest": raw.digest,
-                             "stream": "stdout", "start_byte": 0, "end_byte": end,
-                             "_slice_digest": facts["_slice_digest"]}
-                    # A prepared sibling is not proof of delivery to this model input.
-                    proof = {"same_batch": True} if same_batch else {"reuse_ranges": [reuse]}
-                    return feedback, dict(observation_id=oid, physical_reads=False,
-                                          adapter_calls=0, reused=True, **proof)
                 acquisition = tx.acquisition(case_id, oid)
                 if acquisition is None:
                     return None
