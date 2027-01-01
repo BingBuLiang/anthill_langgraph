@@ -113,6 +113,9 @@ class Worker:
                 if (private / name).is_dir()
             ),
         ):
+            # The private 0700 workspace stays outside the container. Only these
+            # read-only bind roots must be traversable by the separate worker UID.
+            path.chmod(0o755)
             target = "topology" if path == self.topology else path.name
             mounts.extend(
                 ["--mount", f"type=bind,source={path},target=/workspace/{target},readonly"]

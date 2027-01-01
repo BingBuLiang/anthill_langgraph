@@ -14,7 +14,7 @@ from .neighbors import (
     mac_address,
     neighbors,
 )
-from .protocols import vrrp_groups
+from .protocols import interface_scopes, scoped_vrrp_groups
 
 
 class ForwardingEvidence:
@@ -26,15 +26,19 @@ class ForwardingEvidence:
         self._tables = defaultdict(set)
         self._mac_tables = defaultdict(set)
         self._masters = defaultdict(list)
-        for output in snapshot(outputs):
+        outputs = tuple(snapshot(outputs))
+        scope = interface_scopes(outputs)
+        for output in outputs:
             # Validate the whole capture (including trailer counts) before indexing any row.
             try:
                 arp = list(neighbors(output))
                 mac = list(learnings(output))
                 groups = (
-                    list(vrrp_groups(output)) if output.command == "display vrrp verbose" else []
+                    list(scoped_vrrp_groups(output, scope))
+                    if output.command == "display vrrp verbose"
+                    else []
                 )
-                for *_, vm in groups:
+                for *_, vm, _vrf in groups:
                     if vm:
                         mac_address(vm[0])
             except ValueError:
@@ -63,9 +67,9 @@ class ForwardingEvidence:
             for row in mac:
                 self.fdb[row.device, row.vlan, row.mac].append(row)
             if output.command == "display vrrp verbose":
-                for name, _, ip, role, refs, vm in groups:
-                    if role.lower() == "master":
-                        self._masters[output.vrf, ip].append((output.device, name, refs, vm))
+                for name, _, ip, role, refs, vm, vrf in groups:
+                    if vrf is not None and role.lower() == "master":
+                        self._masters[vrf, ip].append((output.device, name, refs, vm))
 
     def lookup(self, device: str, vrf: str, via: str, interface: str) -> dict:
         """Only associate a MAC with learning on the same device and SVI VLAN."""

@@ -18,7 +18,7 @@ from anthill.host.history import (
     request_execution,
     material_delivered,
 )
-from anthill.host.policy import message_pins, require_current_basis
+from anthill.host.policy import ReportReferencesDenied, message_pin_resolver, require_current_basis
 from anthill.reasoning.graph import load_task_graph
 from anthill.reasoning.provenance import trace
 from anthill.reasoning.records import BoundRef
@@ -49,25 +49,41 @@ def validate_report(tx, case_id, actor, request_id, args, *, resolve, topology_b
 
     from anthill.topology.versions import topology_ref, topology_version
 
-    def freeze_basis(pins):
+    def freeze_basis(refs):
         closure = {}
-        if not pins:
+        if not refs:
             return closure
+        resolve_claim = message_pin_resolver(tx, case_id, actor, resolve, kind="claim")
+        issues = []
+        first = {}
         basis = topology_basis() if any(e.source.ref.startswith("topology:") for e in state.relations) else {}
         bind, _ = response_sources(
             tx, case_id, actor, state, bind_version,
             topology_version=lambda ref: topology_version(basis[ref]) if ref in basis else None,
         )
-        for i, pin in enumerate(pins):
+        for i, ref in enumerate(refs):
+            try:
+                pin = resolve_claim(i, ref)
+            except ReferenceIssue as error:
+                issues.append(error)
+                continue
+            if pin in first:
+                issues.append(ReferenceIssue(
+                    "REPORT", "EVIDENCE_DENIED", f"references[{i}]", ref,
+                    guidance=f"This Claim repeats references[{first[pin]}]. Remove the duplicate.",
+                ))
+                continue
+            first[pin] = i
             try:
                 decision = bind(pin, "references")
                 sources = [source.span.span_id for source in decision.sources]
             except DomainError:
-                raise ReferenceIssue(
-                    "REPORT", "EVIDENCE_DENIED", f"references[{i}]", pin,
+                issues.append(ReferenceIssue(
+                    "REPORT", "EVIDENCE_DENIED", f"references[{i}]", ref,
                     guidance="The Claim's sources could not be validated. Check its current "
                              "evidence and dependencies or select a different grounded Claim.",
-                ) from None
+                ))
+                continue
             edges = _basis_relations(state, pin)
             dependencies = {edge.source for edge in edges if topology_ref(edge.source.ref)}
             closure[pin] = {
@@ -76,6 +92,8 @@ def validate_report(tx, case_id, actor, request_id, args, *, resolve, topology_b
                 "evidence": sources,
                 "relations": [edge.ref for edge in edges],
             }
+        if issues:
+            raise ReportReferencesDenied(issues)
         if args["verdict"] in {"SUPPORTED", "REFUTED"}:
             received = received_content(tx, case_id, actor)
             refs = dict.fromkeys(ref for row in closure.values() for ref in row["evidence"])
@@ -107,19 +125,14 @@ def validate_report(tx, case_id, actor, request_id, args, *, resolve, topology_b
     state = load_task_graph(tx, case_id, actor)
     if not state.pinned_hypothesis(target) or resolve(tx, case_id, actor, target) != target:
         raise ContractViolation("REPORT_TARGET_MISMATCH")
-    pins = message_pins(tx, case_id, actor, args.get("references", ()), resolve, kind="claim")
-    if not pins and args["verdict"] != "UNDETERMINED":
+    refs = args.get("references", ())
+    if not refs and args["verdict"] != "UNDETERMINED":
         raise ReferenceIssue(
             "REPORT", "EVIDENCE_DENIED", "references", "",
             guidance="Include a grounded Claim supporting this verdict.",
         )
-    for i, pin in enumerate(pins):
-        if pin in pins[:i]:
-            raise ReferenceIssue(
-                "REPORT", "EVIDENCE_DENIED", f"references[{i}]", pin,
-                guidance=f"This Claim repeats references[{pins.index(pin)}]. Remove the duplicate.",
-            )
-    return {"hypothesis": target, "references": pins, "claim_basis": freeze_basis(pins),
+    closure = freeze_basis(refs)
+    return {"hypothesis": target, "references": list(closure), "claim_basis": closure,
             **{k: args[k] for k in ("coverage", "verdict", "reason")}}
 
 

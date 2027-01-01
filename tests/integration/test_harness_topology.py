@@ -657,3 +657,122 @@ async def test_delivered_mixed_case_device_can_be_targeted_by_inventory_name(tmp
     store, _ = await run(tmp_path, {"EXAMPLE": {VRRP: MASTER}}, actions, root=SCOPING)
     with store.transaction() as tx:
         assert tx.message(CASE, "Q1")["targets"][0].startswith("topology:node:Example@")
+
+
+@pytest.mark.parametrize("partial", [False, True])
+async def test_claim_batch_delivery_and_report(tmp_path, partial):
+    claims = [
+        dict(statement="State is Master.", sources=["E1"]),
+        dict(statement="Interface is Vlanif20.", sources=["E1"]),
+        dict(statement="Virtual IP is 192.0.2.1.", sources=["E1"]),
+    ]
+    if partial:
+        claims.extend([
+            dict(statement="Virtual Router is 1.", sources=["E1"]),
+            dict(statement="Vlanif20 has a VRRP instance.", sources=["E1"]),
+        ])
+        for i in (0, 2, 3):
+            claims.insert(i, dict(statement=f"Unavailable {i}.", sources=["E999"]))
+    refs = [f"C{i}@1" for i in range(1, 6 if partial else 4)]
+
+    def report():
+        actions[GDA] = []
+        return dict(request_id="Q1", references=refs, coverage="PARTIAL",
+                    verdict="SUPPORTED", reason="Verified VRRP state.")
+
+    actions = {
+        GDA: [
+            ("record_evidence", dict(
+                path="EXAMPLE/display_vrrp_verbose.txt", line_ranges=[[1, 3]],
+            )),
+            ("update_hypothesis", dict(hypotheses=[dict(mechanism="A VRRP fault.")])),
+            ("request", dict(receiver=HVA, hypothesis="H1@1")),
+        ],
+        HVA: [
+            ("read_evidence", dict(evidence_id="E1")),
+            ("update_claim", dict(claims=claims)),
+            ("update_claim", dict(claims=[dict(ref="C3@1", relations=[
+                dict(relation="SUPPORTS", target="H1@1", reason="Identifies the virtual IP.")
+            ])])),
+            ("report", report),
+        ],
+    }
+    store, _ = await run(tmp_path, {"EXAMPLE": {VRRP: MASTER}}, actions, mode="disabled")
+    with store.transaction(write=False) as tx:
+        events = tx.diagnosis_events(CASE)
+        batch, link = [e["feedback"] for e in events if e.get("name") == "update_claim"]
+        assert batch["status"] == ("PARTIAL_SUCCESS" if partial else "RECORDED")
+        assert batch["claims"] == refs
+        assert link["relations_added"] == 1
+        receipts = [e["refs"] for e in events if e["kind"] == "material_delivered"
+                    and e["actor"] == "A2" and any(r.startswith("claim:") for r in e["refs"])]
+        assert len(set(receipts[0])) == len(refs)
+        assert receipts[1] == [receipts[0][2]]
+    graph = json.loads((tmp_path / "work/cognition/graph.json").read_text())
+    assert graph["reports"][0]["claims"] == refs
+    assert not graph["pending"]
+
+
+async def test_hypothesis_delivery_requires_next_model_input(tmp_path):
+    actions = [
+        ("update_hypothesis", dict(hypotheses=[dict(mechanism="A VRRP fault.")])),
+        ("update_hypothesis", dict(hypotheses=[dict(ref="H1@1", mechanism="Election fault.")])),
+        ("update_hypothesis", dict(hypotheses=[dict(ref="H1@2", mechanism="Election fault.")])),
+        ("update_hypothesis", dict(hypotheses=[dict(ref="H1@2", mechanism="Priority fault.")])),
+    ]
+    store, _ = await run(tmp_path, {"EXAMPLE": {VRRP: MASTER}}, actions, mode="disabled")
+    with store.transaction(write=False) as tx:
+        updates = [e["feedback"] for e in tx.diagnosis_events(CASE)
+                   if e.get("name") == "update_hypothesis"]
+        assert [f["status"] for f in updates] == ["UPDATED", "UPDATED", "UNCHANGED", "UPDATED"]
+        assert updates[-1]["hypotheses"][0]["ref"] == "H1@3"
+        assert sorted(r.split("@")[1] for r in material_delivered(tx, CASE, "A1")
+                      if r.startswith("hyp:")) == ["1", "2"]
+
+
+async def test_claim_receipts_require_complete_batch_on_wire(tmp_path, monkeypatch):
+    from anthill.contracts.errors import ContractViolation
+    from anthill.host.harness import HarnessTools
+
+    checked = []
+    original = HarnessTools.record_decision
+
+    def check_wire(tools, turn, wire, reply):
+        if tools.previous and tools.previous[0][1] == "update_claim":
+            body = json.loads(wire)
+            block = body["messages"][-1]["content"][0]["content"][0]
+            result = json.loads(block["text"])
+            if result["claims"]:
+                assert result["statements"] == {"C1@1": "Master.", "C2@1": "Vlanif20."}
+                del result["statements"]["C2@1"]
+                block["text"] = json.dumps(result, ensure_ascii=False)
+                with pytest.raises(ContractViolation, match="TOOL_RESULT_NOT_DELIVERED"):
+                    original(tools, turn, json.dumps(body).encode(), reply)
+                with tools.store.transaction(write=False) as tx:
+                    delivered = material_delivered(tx, CASE, "A2")
+                    assert not any(r.startswith("claim:") for r in delivered)
+            checked.append(result["claims"])
+        return original(tools, turn, wire, reply)
+
+    monkeypatch.setattr(HarnessTools, "record_decision", check_wire)
+    actions = {
+        GDA: [
+            ("record_evidence", dict(
+                path="EXAMPLE/display_vrrp_verbose.txt", line_ranges=[[1, 3]],
+            )),
+            ("update_hypothesis", dict(hypotheses=[dict(mechanism="A VRRP fault.")])),
+            ("request", dict(receiver=HVA, hypothesis="H1@1")),
+        ],
+        HVA: [
+            ("read_evidence", dict(evidence_id="E1")),
+            ("update_claim", dict(claims=[dict(statement=s, sources=["E1"])
+                                          for s in ("Master.", "Vlanif20.")])),
+            ("update_claim", dict(relations=[dict(source="E1", target="H1@1",
+                                                  relation="REFUTES", reason="Active.")])),
+            ("read_evidence", dict(evidence_id="E1")),
+        ],
+    }
+    store, _ = await run(tmp_path, {"EXAMPLE": {VRRP: MASTER}}, actions, mode="disabled")
+    assert checked == [["C1@1", "C2@1"], []]
+    with store.transaction(write=False) as tx:
+        assert len([r for r in material_delivered(tx, CASE, "A2") if r.startswith("claim:")]) == 2

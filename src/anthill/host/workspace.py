@@ -255,14 +255,14 @@ async def case_workspace(store, case_id, network, limits, initial, directory=Non
                 limits["workspace_digest"] = workspace.version
             elif limits.get("workspace_digest") != workspace.version:
                 raise ValueError("Static workspace changed during recovery")
-        (workspace.base / "inventory" / "devices.json").write_text(
-            json.dumps(sorted(task.readable_devices))
-        )
+        devices = workspace.base / "inventory" / "devices.json"
+        devices.write_text(json.dumps(sorted(task.readable_devices)))
+        devices.chmod(0o444)
         from anthill.knowledge.skills import DEFAULT_SKILL_REGISTRY
 
-        (workspace.base / "skills" / "catalog.json").write_text(
-            json.dumps(DEFAULT_SKILL_REGISTRY.catalog())
-        )
+        catalog = workspace.base / "skills" / "catalog.json"
+        catalog.write_text(json.dumps(DEFAULT_SKILL_REGISTRY.catalog()))
+        catalog.chmod(0o444)
         yield workspace
     finally:
         await workspace.retire({})

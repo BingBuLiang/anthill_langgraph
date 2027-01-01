@@ -12,6 +12,7 @@ from anthill.topology.expansion import functional_graph
 from anthill.topology.expansion.inputs import CONFIGS
 from anthill.topology.expansion.layer2 import vlan_hints
 from anthill.topology.expansion.layer3 import address_rows
+from anthill.topology.expansion.protocols import interface_scopes
 from anthill.topology.flow import _IP, symptom_flow, symptom_vlans
 
 
@@ -105,10 +106,11 @@ def _l3(view, question, hints, flow, interfaces, gaps):
         except ValueError:
             continue
     ips = list(dict.fromkeys(ips))
+    resolve_scope = interface_scopes(view.outputs)
     candidates = []
     for output in sorted(view.outputs, key=lambda o: (o.device, o.command, o.observation_id)):
         try:
-            for row in address_rows([output]):
+            for row in address_rows([output], resolve_scope=resolve_scope):
                 candidates.append(row)
                 # A Master VIP is an ownership candidate, not an interface IP.
                 if output.command != "display vrrp verbose":
@@ -358,10 +360,11 @@ def _function_edges(view, gaps):
     try:
         graph = view.functions
     except ValueError:
-        # Never reconstruct cross-device associations from a subset of the snapshot.
+        # Keep local interface bindings without reconstructing cross-device associations.
+        resolve_scope = interface_scopes(view.outputs)
         for output in sorted(view.outputs, key=lambda o: (o.device, o.command, o.observation_id)):
             try:
-                graph = functional_graph([output])
+                graph = functional_graph([output], resolve_scope=resolve_scope)
             except ValueError:
                 gaps.append(_capture_gap(output, "functional_parse_failed"))
                 continue

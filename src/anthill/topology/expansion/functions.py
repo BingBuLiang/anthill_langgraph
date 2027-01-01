@@ -12,7 +12,7 @@ from collections.abc import Iterable
 import networkx as nx
 
 from .inputs import CONFIGS, CliOutput, configured_ipv4, interfaces, port, snapshot
-from .protocols import add_protocol_states
+from .protocols import add_protocol_states, interface_scopes
 
 
 def _config(graph, output, addresses):
@@ -147,11 +147,14 @@ def _hrp_pairs(graph, addresses):
             graph.add_edge(left, right, relation="hrp_peer_candidate", vrf=vrf, refs=first + second)
 
 
-def functional_graph(outputs: Iterable[CliOutput]) -> nx.MultiDiGraph:
+def functional_graph(outputs: Iterable[CliOutput], *, resolve_scope=None) -> nx.MultiDiGraph:
     """Explicit bindings and observed protocol states, without inferring traffic ownership."""
     graph = nx.MultiDiGraph()
     addresses = defaultdict(list)
-    for output in snapshot(outputs):
+    outputs = tuple(snapshot(outputs))
+    if resolve_scope is None:
+        resolve_scope = interface_scopes(outputs)
+    for output in outputs:
         if output.command in CONFIGS:
             _config(graph, output, addresses)
         elif output.command in {
@@ -160,6 +163,6 @@ def functional_graph(outputs: Iterable[CliOutput]) -> nx.MultiDiGraph:
             "show ip ospf neighbor",
             "show ip ospf neighbors",
         }:
-            add_protocol_states(graph, output)
+            add_protocol_states(graph, output, resolve_scope)
     _hrp_pairs(graph, addresses)
     return graph

@@ -41,6 +41,40 @@ def bash(command):
 
 
 @pytest.mark.skipif(not os.getenv("TEST_NATIVE_BASH"), reason="requires isolated Docker image")
+async def test_private_workspace_mounts():
+    from types import SimpleNamespace
+
+    from anthill.host.shared_files import SharedFiles
+    from anthill.host.workspace import case_workspace
+
+    initial = [SimpleNamespace(task=SimpleNamespace(readable_devices={"A"}))]
+    limits = {"workspace": {"workspace_enabled": True, "workspace_scope": "authorized_snapshot"}}
+    previous = os.umask(0o077)
+    try:
+        async with case_workspace(None, CASE, None, limits, initial) as workspace:
+            worker = workspace.agent("A1")
+            workspace._publish("A/output.txt", None, b"marker\n")
+            evidence = SharedFiles(workspace.base / "evidence")
+            evidence.publish("evidence.json", b"{}")
+            evidence.attach(worker.topology.parent / "evidence")
+            await worker.start()
+            assert workspace.base.stat().st_mode & 0o777 == 0o700
+            assert worker.topology.parent.stat().st_mode & 0o777 == 0o700
+            for path in (workspace.root, workspace.base / "inventory", workspace.base / "skills",
+                         worker.topology, worker.topology.parent / "evidence"):
+                assert path.stat().st_mode & 0o007 == 0o005, path
+            for name in ("inventory/devices.json", "skills/catalog.json"):
+                assert (workspace.base / name).stat().st_mode & 0o007 == 0o004
+            result = await worker.run(
+                "cat A/output.txt && cat ../inventory/devices.json ../skills/catalog.json "
+                "../evidence/evidence.json >/dev/null && test ! -w ."
+            )
+            assert result["exit_code"] == 0 and result["output"] == "marker\n", result
+    finally:
+        os.umask(previous)
+
+
+@pytest.mark.skipif(not os.getenv("TEST_NATIVE_BASH"), reason="requires isolated Docker image")
 async def test_loop(tmp_path, monkeypatch):
     monkeypatch.setenv("ANTHILL_WORKSPACE_ENABLED", "true")
     monkeypatch.setenv("ANTHILL_BASH_ENABLED", "true")

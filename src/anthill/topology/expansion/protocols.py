@@ -2,7 +2,34 @@
 
 import re
 
-from .inputs import port
+from .inputs import CONFIGS, interfaces, port
+
+
+def interface_scopes(outputs):
+    """Resolve mixed protocol captures by local interface in this snapshot only."""
+    bindings = {}
+    for output in outputs:
+        if output.command not in CONFIGS:
+            continue
+        for name, vrf, refs, _ in interfaces(output):
+            key = output.device, name
+            if key in bindings:
+                prior, sources = bindings[key]
+                if prior != vrf:
+                    vrf = None
+                refs = (*sources, *refs)
+            bindings[key] = vrf, refs
+
+    def scope(output, interface):
+        binding = bindings.get((output.device, interface))
+        if binding is None:
+            return output.vrf, ()
+        vrf, refs = binding
+        if output.vrf != "default" and output.vrf != vrf:
+            return None, refs
+        return vrf, refs if vrf != output.vrf else ()
+
+    return scope
 
 
 def vrrp_groups(output):
@@ -28,17 +55,23 @@ def vrrp_states(output):
         yield name, vrid, vip, role, refs
 
 
-def add_protocol_states(graph, output):
+def scoped_vrrp_groups(output, scope):
+    for name, vrid, vip, role, refs, mac in vrrp_groups(output):
+        vrf, binding = scope(output, name)
+        yield name, vrid, vip, role, (*refs, *binding), mac, vrf
+
+
+def add_protocol_states(graph, output, scope):
     device = output.device
     if output.command == "display vrrp verbose":
-        for name, vrid, vip, role, refs in vrrp_states(output):
+        for name, vrid, vip, role, refs, _, vrf in scoped_vrrp_groups(output, scope):
             graph.add_edge(
                 (device, "interface", name),
                 (device, "virtual_ip", vip),
                 relation="vrrp_state",
                 state=role,
                 vrid=vrid,
-                vrf=output.vrf,
+                vrf=vrf if vrf is not None else "unknown",
                 refs=refs,
             )
         return
@@ -47,14 +80,16 @@ def add_protocol_states(graph, output):
         if output.command in {"show ip ospf neighbor", "show ip ospf neighbors"}:
             fields = line.split()
             if len(fields) >= 6 and fields[1].isdigit() and "/" in fields[2]:
+                interface = port(fields[-1])
+                vrf, binding = scope(output, interface)
                 graph.add_edge(
-                    (device, "interface", port(fields[-1])),
+                    (device, "interface", interface),
                     (device, "ipv4", fields[-2]),
                     relation="ospf_neighbor",
                     state=fields[2].split("/")[0].upper(),
                     router_id=fields[0],
-                    vrf=output.vrf,
-                    refs=(ref,),
+                    vrf=vrf if vrf is not None else "unknown",
+                    refs=(ref, *binding),
                 )
         elif output.command == "display ospf peer":
             if match := re.search(r"interface [\d.]+\s*\(([^)]+)\)", line):
@@ -62,13 +97,14 @@ def add_protocol_states(graph, output):
             elif match := re.match(r"Router ID:\s*(\S+)\s+Address\s*:\s*(\S+)", line):
                 router_id, peer, peer_ref = match[1], match[2], ref
             elif interface and peer and (match := re.match(r"State\s*:\s*(\S+)", line)):
+                vrf, binding = scope(output, interface)
                 graph.add_edge(
                     (device, "interface", interface),
                     (device, "ipv4", peer),
                     relation="ospf_neighbor",
                     state=match[1].upper(),
                     router_id=router_id,
-                    vrf=output.vrf,
-                    refs=(start, peer_ref, ref),
+                    vrf=vrf if vrf is not None else "unknown",
+                    refs=(start, peer_ref, ref, *binding),
                 )
                 peer = None

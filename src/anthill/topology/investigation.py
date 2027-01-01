@@ -8,6 +8,7 @@ from anthill.topology.derived import format_logical_refs
 from anthill.topology.expansion.inputs import CONFIGS, port
 from anthill.topology.expansion.layer3 import address_rows
 from anthill.topology.expansion.neighbors import learnings, mac_address
+from anthill.topology.expansion.protocols import interface_scopes
 from anthill.topology.flow import endpoints, symptom_flow, symptom_vlans
 
 
@@ -323,10 +324,11 @@ def questions(view, symptom, flow=None, vlans=(), addresses=()):
         if functions is not None and vlans:
             _vrrp_masters(view, vlans, tables, emit)
         _lookups(view, addresses, tables, emit)
+        resolve_scope = interface_scopes(view.outputs)
         owners = []
         for output in view.outputs:
             try:
-                rows = list(address_rows([output]))
+                rows = list(address_rows([output], resolve_scope=resolve_scope))
             except ValueError:
                 emit(
                     output.device,

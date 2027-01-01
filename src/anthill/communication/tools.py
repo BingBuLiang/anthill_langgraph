@@ -11,7 +11,12 @@ from anthill.contracts.errors import ContractViolation
 from anthill.contracts.references import ReferenceIssue
 from anthill.host.history import GENERAL, SCOPING, VERIFIER, delivered_messages, delivered_requests, replyable_requests
 from anthill.host.instances import ROOT_TASK, create_agent
-from anthill.host.policy import handoff_pins, message_pins
+from anthill.host.policy import (
+    ReportReferencesDenied,
+    handoff_pins,
+    message_pin_resolver,
+    message_pins,
+)
 
 
 class Cancel(StrictModel):
@@ -154,7 +159,8 @@ def communication_rejection(feedback, actor, tx, case_id, name, args):
         detail = {"field_path": field, "next_step": guidance}
         if prior := feedback.get("detail"):
             feedback["detail"] = [
-                {**row, "invalid_field": row["field_path"], "next_step": guidance}
+                {**row, "invalid_field": row["field_path"],
+                 "next_step": row.get("message", guidance) if role == VERIFIER else guidance}
                 for row in prior
             ]
         else:
@@ -220,17 +226,17 @@ def _report(tx, case_id, actor, rid, args, resolve, validate_report):
             raise ContractViolation("UNEXPECTED_" + key.upper())
     if not args.get("references") and not args.get("reason"):
         raise ContractViolation("REPORT_CONTENT_REQUIRED")
-    return {
-        "reason": args.get("reason"),
-        "references": message_pins(
-            tx,
-            case_id,
-            actor,
-            args.get("references", ()),
-            resolve,
-            kind="topology" if tx.instances(case_id)[actor]["capability"] == SCOPING else None,
-        ),
-    }
+    kind = "topology" if tx.instances(case_id)[actor]["capability"] == SCOPING else None
+    bind = message_pin_resolver(tx, case_id, actor, resolve, kind=kind)
+    pins, issues = [], []
+    for i, ref in enumerate(args.get("references", ())):
+        try:
+            pins.append(bind(i, ref))
+        except ReferenceIssue as error:
+            issues.append(error)
+    if issues:
+        raise ReportReferencesDenied(issues)
+    return {"reason": args.get("reason"), "references": pins}
 
 
 def _reuse(tx, case_id, actor, target, payload, relations):
@@ -350,12 +356,20 @@ def send(
             if not payload.get(field) or (field == "hypothesis" and name != "request"):
                 continue
             pins = [payload[field]] if field == "hypothesis" else payload[field]
+            issues = []
             for i, pin in enumerate(pins):
                 if not authorize(tx, case_id, actor, "disclose", (recipient, pin)):
                     path = field if field == "hypothesis" else f"{field}[{i}]"
                     ref = args[field] if field == "hypothesis" else args[field][i]
-                    raise ReferenceIssue("REFERENCE", "DENIED", path, ref,
-                                         guidance="Use a reference authorized for this recipient.")
+                    issue = ReferenceIssue(
+                        "REFERENCE", "DENIED", path, ref,
+                        guidance="Use a reference authorized for this recipient.",
+                    )
+                    if name != "report":
+                        raise issue
+                    issues.append(issue)
+            if issues:
+                raise ReportReferencesDenied(issues)
             if name == "request" and field != "hypothesis":
                 payload[field] = list(dict.fromkeys(pins))
     if row is None:

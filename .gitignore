@@ -116,3 +116,4 @@ before_anthill
 public_revision
 trace_*/
 /.workspace/
+.anthill_runs_server4

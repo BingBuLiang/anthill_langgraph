@@ -28,7 +28,9 @@ from anthill.evidence.coverage import range_gaps
 from anthill.evidence.observations import OBSERVATION_READ_ACTIONS, OBSERVATION_SEARCH_ACTIONS
 from anthill.evidence.raw_outputs import OBSERVATION_WINDOW_BYTES
 from anthill.evidence.tools import PERMISSION_GUIDANCE as EVIDENCE_GUIDANCE
+from anthill.host.cognition_refs import public_refs
 from anthill.host.history import CANCEL_EVENTS, COGNITION_WRITE_TOOLS
+from anthill.host.policy import ReportReferencesDenied
 from anthill.host.tools import ACTIONS, tool_arguments
 from anthill.host.validation import protocol_issue, rejection_result, validation_detail
 from anthill.network.tools import (
@@ -36,6 +38,7 @@ from anthill.network.tools import (
     denied_cli_key,
     new_observation,
 )
+from anthill.reasoning.graph import load_task_graph
 from anthill.topology.tools import TOPOLOGY_WRITE_EVENTS
 from anthill.tools.feedback import action_result
 
@@ -466,6 +469,14 @@ def contract_rejection(tx, case_id, actor, name, args, error):
     )}
     if isinstance(error, HandoffReferencesDenied):
         feedback["detail"] = error.detail
+    elif isinstance(error, ReportReferencesDenied):
+        state = load_task_graph(tx, case_id, actor)
+        aliases = {ref: short for short, ref in state.communication_ids().items()} if state else {}
+        feedback["detail"] = public_refs([
+            {"stage": "REFERENCE_VALIDATION", "field_path": issue.field,
+             "message": issue.guidance, "reference": issue.ref}
+            for issue in error.issues
+        ], aliases)
     elif isinstance(error, ReferenceIssue):
         detail = {"stage": "REFERENCE_VALIDATION", "field_path": error.field[:160],
                   "message": error.guidance[:480] or "Select an authorized, delivered reference."}

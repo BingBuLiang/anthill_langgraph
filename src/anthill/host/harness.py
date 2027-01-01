@@ -156,6 +156,7 @@ class HarnessTools:
         symptoms = tx.get(self.case).task.goal.symptoms
         topology = self.hooks.get("topology_files") if "query_topology" in self.menu else None
         self.ledger_path.write_text(ledger_json(entries, symptoms, graph, topology))
+        self.ledger_path.chmod(0o644)
 
     def prepare(self, role):
         self.role = role
@@ -371,6 +372,11 @@ class HarnessTools:
                 ):
                     raise ContractViolation("TOOL_RESULT_NOT_DELIVERED")
                 acknowledged.append([self.turn, i])
+                if name in ("update_claim", "update_hypothesis"):
+                    for version in pin or ():
+                        if version not in refs:
+                            refs.append(version)
+                    continue
                 if name in ("record_topology", "correct_topology") and pin:
                     # The ID acknowledgement authorizes handoff only. No detail receipt.
                     tx.record(self.case, kind="topology_archived", entities=pin)
@@ -582,21 +588,31 @@ class HarnessTools:
             if name in ("update_hypothesis", "update_claim") and feedback.get("status") in (
                 "UPDATED",
                 "RECORDED",
+                "PARTIAL_SUCCESS",
+                "UNCHANGED",
             ):
                 graph = load_task_graph(tx, self.case, self.actor)
-                if name == "update_hypothesis" and self.ledger_path:
+                hypothesis = name == "update_hypothesis"
+                if hypothesis and self.ledger_path and feedback["status"] == "UPDATED":
                     self.publish_ledger(tx, graph)
-                field = "hypotheses" if name == "update_hypothesis" else "claims"
-                ref = feedback[field][0]
-                short, version = (ref if isinstance(ref, str) else ref["ref"]).split("@")
-                key = graph.communication_ids()[short]
-                row = graph.hypothesis(key) or graph.claims[key]
-                if row.version != int(version):
-                    raise ContractViolation("VERSION_MISMATCH")
-                feedback = dict(
-                    feedback, statement=getattr(row, "statement", None) or row.mechanism
-                )
-                receipt = key + "@" + version
+                field = "hypotheses" if hypothesis else "claims"
+                ids = graph.communication_ids()
+                receipt = []
+                statements = {}
+                for item in feedback[field]:
+                    ref = item if isinstance(item, str) else item["ref"]
+                    short, version = ref.split("@")
+                    key = ids[short]
+                    row = graph.hypothesis(key) if hypothesis else graph.claims[key]
+                    if row.version != int(version):
+                        raise ContractViolation("VERSION_MISMATCH")
+                    statements[ref] = row.mechanism if hypothesis else row.statement
+                    receipt.append(key + "@" + version)
+                if statements:
+                    # Keep the original first-row preview and show every version in a batch.
+                    feedback = dict(feedback, statement=next(iter(statements.values())))
+                    if len(statements) > 1:
+                        feedback["statements"] = statements
             if (
                 name in ("request", "report", "handoff")
                 and event["outcome"] == "ACCEPTED"

@@ -30,7 +30,9 @@ def longest_match(routes: list[Route], target: IPv4Address) -> list[Route]:
 
 
 _IP = r"(?:\d{1,3}\.){3}\d{1,3}"
-_VRP = re.compile(rf"(?:(?P<prefix>{_IP}/\d+)\s+)?(\S+)\s+\d+\s+\d+\s+([A-Z-]*)\s+({_IP})\s+(\S+)")
+_VRP = re.compile(
+    rf"(?:({_IP}/\d+)\s+)?(\S+)\s+(\d+)\s+(\d+)\s+([A-Z-]*)\s+({_IP})\s+(\S+)"
+)
 _IOS = re.compile(
     rf"(?:(.+?)\s+({_IP}/\d+)\s+)?(?:is directly connected, (\S+)"
     rf"|\[[\d/]+\] via ({_IP})(?:, (?:[^,]+, )?(\S+))?)"
@@ -44,7 +46,9 @@ def parse_routes(output: CliOutput, vrf: str) -> list[Route]:
     result = []
     table = output.vrf
     prefix = protocol = None
-    count = None
+    count = destinations = None
+    recursive = {}
+    extra_exits = 0
     first = None
     for line, ref in output.lines():
         if header := re.fullmatch(r"Routing Tables?\s*:\s*(\S+)", line):
@@ -60,14 +64,26 @@ def parse_routes(output: CliOutput, vrf: str) -> list[Route]:
         if table != vrf or not line:
             continue
         if output.command == "display ip routing-table":
+            if total := re.search(r"Destinations\s*:\s*(\d+)", line):
+                destinations = int(total[1])
             if total := re.search(r"Routes\s*:\s*(\d+)", line):
                 count = int(total[1])
             match = _VRP.fullmatch(line)
             if not match:
-                if re.match(_IP + "/", line):
+                if re.match(_IP + "/", line) or re.match(r"\S+\s+\d+\s+\d+\b", line):
                     raise ValueError(f"Unsupported route at {ref}")
                 continue
-            dest, protocol, flags, via, iface = match.groups()
+            dest, protocol, preference, cost, flags, via, iface = match.groups()
+            # VRP counts a relayed route once even when it resolves to several exits.
+            # Only fold continuation rows of the same prefix and original next hop.
+            if dest:
+                recursive.clear()
+            if "R" in flags:
+                key = protocol, preference, cost, flags, via
+                exits = recursive.setdefault(key, set())
+                if exits and port(iface) not in exits:
+                    extra_exits += 1
+                exits.add(port(iface))
             if protocol.lower() == "direct":
                 via = None
             if "B" in flags:
@@ -122,6 +138,10 @@ def parse_routes(output: CliOutput, vrf: str) -> list[Route]:
             raise ValueError(f"Missing route prefix at {ref}")
         refs = (ref,) if dest else (first, ref)
         result.append(Route(prefix, protocol, IPv4Address(via) if via else None, port(iface), refs))
-    if count is not None and count != len(result):
-        raise RouteCountMismatch(output.observation_id, count, len(result))
+    if destinations is not None:
+        parsed = len({row.prefix for row in result})
+        if parsed != destinations:
+            raise RouteCountMismatch(output.observation_id, destinations, parsed)
+    if count is not None and count != len(result) - extra_exits:
+        raise RouteCountMismatch(output.observation_id, count, len(result) - extra_exits)
     return result

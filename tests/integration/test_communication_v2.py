@@ -637,3 +637,74 @@ async def test_request_without_references_survives_retracted_grounding(tmp_path,
     with store.transaction(write=False) as tx:
         [report] = formal_reports(tx, CASE)
         assert report["hypothesis"] == tx.message(CASE, "Q1")["hypothesis"]
+
+
+async def test_report_collects_bad_claims_and_preserves_request(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "report-errors.db")
+    turns = Counter()
+    refs = ["C1@1", "C1", "C999@1", "H1@1", "C1@9", "E1"]
+    reply = dict(request_id="Q1", coverage="PARTIAL", verdict="SUPPORTED", reason="Checked.")
+
+    def respond(ctx):
+        role = ctx["capability"]
+        turns[role] += 1
+        n = turns[role]
+        if role == GDA:
+            if n == 1:
+                append_observation(store)
+                return [("update_hypothesis", dict(hypotheses=[dict(mechanism="VRRP fault.")])),
+                        RECORD_SAMPLE]
+            if n == 2:
+                return [("request", dict(receiver=HVA, hypothesis="H1@1", references=["E1"])), WAIT]
+            return [WAIT]
+        if n == 1:
+            return [("read_evidence", dict(evidence_id="E1"))]
+        if n == 2:
+            return [("update_claim", dict(claims=[dict(statement="Observed.", sources=["E1"])]))]
+        if n == 3:
+            assert ctx["projection"]["feedback"][0]["claims"] == ["C1@1"]
+            return [("report", dict(reply, references=refs))]
+        assert n == 4 and ctx["inbound"] == ["Q1"]
+        [failure] = ctx["projection"]["feedback"]
+        assert failure["reason_code"] == "REPORT_EVIDENCE_DENIED"
+        assert [(d["field_path"], d["reference"]) for d in failure["detail"]] == [
+            (f"references[{i}]", ref) for i, ref in enumerate(refs) if i
+        ]
+        assert all(d["next_step"] for d in failure["detail"])
+        assert "duplicate" in failure["detail"][0]["message"]
+        return [("report", dict(reply, references=["C1@1"])), WAIT]
+
+    await diagnose(store, monkeypatch, respond)
+    with store.transaction(write=False) as tx:
+        [report] = formal_reports(tx, CASE)
+        assert len(report["references"]) == 1
+        [failure] = [e for e in tx.diagnosis_events(CASE)
+                     if e.get("name") == "report" and e["outcome"] == "REJECTED"]
+        assert "claim:" not in str(failure["detail"]) and "hyp:" not in str(failure["detail"])
+
+
+async def test_scoping_report_lists_every_invalid_topology_reference(tmp_path, monkeypatch):
+    store = SQLiteDomainStore(tmp_path / "topology-report.db")
+    turns = Counter()
+
+    def respond(ctx):
+        role = ctx["capability"]
+        turns[role] += 1
+        if role == GDA:
+            if turns[role] == 1:
+                return [("request", dict(receiver=SCOPING, instruction="Check adjacency.")), WAIT]
+            return [WAIT]
+        reply = dict(request_id="Q1", reason="No confirmed adjacency.")
+        if turns[role] == 1:
+            return [("report", dict(reply, references=["unknown", "E99"]))]
+        assert turns[role] == 2 and ctx["inbound"] == ["Q1"]
+        [failure] = ctx["projection"]["feedback"]
+        assert failure["reason_code"] == "REFERENCE_DENIED"
+        assert [(d["field_path"], d["reference"]) for d in failure["detail"]] == [
+            ("references[0]", "unknown"), ("references[1]", "E99"),
+        ]
+        return [("report", reply), WAIT]
+
+    await diagnose(store, monkeypatch, respond)
+    with store.transaction(write=False) as tx:
+        assert not tx.relations(CASE)

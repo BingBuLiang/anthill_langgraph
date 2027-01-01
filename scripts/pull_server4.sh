@@ -1,0 +1,1 @@
+rsync -avz hkq@server4:/home/hkq/anthill_langgraph/.anthill_runs/session-20270102-014525/20270102-014525-Q81 /Users/bing/Projects/codewriting_docter/Huawei/anthill-native-bash/.anthill_runs_server4

@@ -8,11 +8,11 @@ from ipaddress import IPv4Address, IPv4Interface
 import networkx as nx
 
 from .inputs import CONFIGS, CliOutput, configured_ipv4, interfaces, parse_gap, port, snapshot
-from .protocols import vrrp_states
+from .protocols import interface_scopes, scoped_vrrp_groups
 from .routes import Route, RouteCountMismatch, longest_match, parse_routes
 
 
-def _addresses(output, vrf):
+def _addresses(output, vrf, resolve_scope):
     if output.command in CONFIGS:
         for interface, scope, refs, body in interfaces(output):
             if scope != vrf:
@@ -20,12 +20,12 @@ def _addresses(output, vrf):
             for line, ref in body:
                 if address := configured_ipv4(line):
                     yield address, interface, (*refs, ref)
+    elif output.command == "display vrrp verbose":
+        for name, _, vip, state, refs, _, scope in scoped_vrrp_groups(output, resolve_scope):
+            if scope == vrf and state.lower() == "master":
+                yield IPv4Address(vip), name, refs
     elif output.vrf != vrf:
         return
-    elif output.command == "display vrrp verbose":
-        for name, _, vip, state, refs in vrrp_states(output):
-            if state.lower() == "master":
-                yield IPv4Address(vip), name, refs
     elif output.command == "ip addr":
         name = start = None
         for line, ref in output.lines():
@@ -51,10 +51,13 @@ def _addresses(output, vrf):
                     yield IPv4Interface(fields[1]).ip, port(fields[0]), (ref,)
 
 
-def address_rows(outputs, vrf="default"):
+def address_rows(outputs, vrf="default", *, resolve_scope=None):
     """Address ownership candidates, including observed VRRP masters."""
-    for output in snapshot(outputs):
-        for ip, interface, refs in _addresses(output, vrf):
+    outputs = tuple(snapshot(outputs))
+    if resolve_scope is None:
+        resolve_scope = interface_scopes(outputs)
+    for output in outputs:
+        for ip, interface, refs in _addresses(output, vrf, resolve_scope):
             yield dict(device=output.device, interface=interface, address=str(ip), refs=refs)
 
 
@@ -99,9 +102,11 @@ def route_inputs(outputs, vrf, gaps=None):
     owners = defaultdict(lambda: defaultdict(set))
     tables = {}
     invalid = set()
+    outputs = tuple(outputs)
+    resolve_scope = interface_scopes(outputs)
     for output in outputs:
         try:
-            addresses = list(_addresses(output, vrf))
+            addresses = list(_addresses(output, vrf, resolve_scope))
         except ValueError:
             if gaps is None:
                 raise

@@ -9,7 +9,7 @@ from anthill.host.shared_files import SharedFiles, observation_paths
 from anthill.topology.derived import format_logical_refs
 from anthill.topology.expansion.layer2 import vlan_hints
 from anthill.topology.expansion.layer3 import route_inputs
-from anthill.topology.expansion.protocols import vrrp_states
+from anthill.topology.expansion.protocols import interface_scopes, scoped_vrrp_groups
 from anthill.topology.flow import symptom_vlans
 from anthill.topology.pool import content
 from anthill.topology.query import QueryTopologyInput, source_lookup
@@ -63,11 +63,13 @@ def _l3(snapshot):
         if device not in snapshot.paths.invalid
         for row in rows
     ]
+    scope = interface_scopes(snapshot.outputs)
     vips = {
         vip
         for output in snapshot.outputs
-        if output.command == "display vrrp verbose" and output.vrf == "default"
-        for _, _, vip, _, _ in vrrp_states(output)
+        if output.command == "display vrrp verbose"
+        for _, _, vip, _, _, _, vrf in scoped_vrrp_groups(output, scope)
+        if vrf == "default"
     }
     lookups = {}
     for vip in sorted(vips):

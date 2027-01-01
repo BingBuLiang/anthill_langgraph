@@ -488,21 +488,32 @@ def message_pins(tx, case_id, actor, refs, resolve, *, kind=None, field="referen
     """Resolve only current knowledge. A short ID cannot upgrade an old receipt."""
     if not refs:
         return []
+    bind = message_pin_resolver(tx, case_id, actor, resolve, kind=kind, field=field)
+    return [bind(i, ref) for i, ref in enumerate(refs)]
+
+
+def message_pin_resolver(tx, case_id, actor, resolve, *, kind, field="references"):
     state = load_task_graph(tx, case_id, actor)
     aliases = state.communication_ids() if state else {}
     delivered = material_delivered(tx, case_id, actor)
-    pins = []
-    for index, ref in enumerate(refs):
+
+    def bind(index, ref):
         path = "hypothesis" if kind == "hyp" else f"{field}[{index}]"
         key = aliases.get(ref, ref.rpartition("@")[0] or ref)
         subject = (state.hypothesis(key) or state.claims.get(key)) if state else None
         if subject and kind != "topology":
             pin = f"{key}@{subject.version}"
-            if (ref not in {pin, key} and ref not in aliases) or pin not in delivered:
+            wrong_version = ref not in {pin, key} and ref not in aliases
+            if wrong_version or pin not in delivered:
                 if kind == "claim":
                     raise ReferenceIssue(
                         "REPORT", "EVIDENCE_DENIED", path, ref,
-                        guidance="Use the current delivered Claim version.",
+                        guidance=(
+                            "This version is not current. Copy the exact current Claim version."
+                            if pin in delivered else
+                            "The current Claim version was not delivered. Use a Claim returned "
+                            "to you in this investigation."
+                        ),
                     )
                 raise ReferenceIssue("REQUEST_TARGET", "UNAVAILABLE", path, ref,
                                      guidance="Use a current delivered version of this item.")
@@ -543,8 +554,16 @@ def message_pins(tx, case_id, actor, refs, resolve, *, kind=None, field="referen
             elif field == "references" and ref.startswith("E"):
                 guidance = "Use a current Evidence ID authorized for sharing."
             raise ReferenceIssue("REFERENCE", "DENIED", path, ref, guidance=guidance)
-        pins.append(resolved)
-    return pins
+        return resolved
+
+    return bind
+
+
+class ReportReferencesDenied(ContractViolation):
+    def __init__(self, issues):
+        self.issues = issues
+        self.code = issues[0].code
+        super().__init__(self.code)
 
 
 def cli_allowed(task):
