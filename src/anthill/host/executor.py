@@ -13,7 +13,7 @@ from anthill.evidence.search import SearchAccess, SearchObservationsTool
 from anthill.evidence.sources import material as resolve_material
 from anthill.evidence.tools import (
     EvidenceAccess, ObservationReadCapability, ReadObservationTool,
-    RecordEvidenceTool, ReadEvidenceTool, SearchEvidenceTool,
+    WorkspaceEvidenceTool, RecordEvidenceTool, ReadEvidenceTool, SearchEvidenceTool,
 )
 from anthill.host import policy
 from anthill.host.budget import BudgetResource, charge
@@ -53,7 +53,7 @@ from anthill.topology.tools import (
 def runtime_hooks(
     *, roles, read_gateway, allow_model_raw_output=False,
     skill_registry=None, store=None, read_seconds=None, command_catalog=None, check_output=None,
-    decision_source=None, topology_mode="disabled",
+    decision_source=None, topology_mode="disabled", workspace=None, options=None,
 ):
     """Bind one Case's frozen policy and real read gateway; SQLite owns all mutable state."""
     registered = frozenset(roles.ids())
@@ -171,7 +171,8 @@ def runtime_hooks(
                            topology=QueryProvider(tx, case_id, actor))
 
     tools = ToolRegistry([
-        register_feedback_tool(RecordEvidenceTool(), observation_context),
+        register_feedback_tool(WorkspaceEvidenceTool(workspace) if workspace else RecordEvidenceTool(),
+                               observation_context),
         register_feedback_tool(ReadEvidenceTool(), observation_context),
         register_feedback_tool(SearchEvidenceTool(), observation_context),
         _tool("list_commands", ListCommands, partial(commands, catalog=catalog), foldable=True),
@@ -193,6 +194,12 @@ def runtime_hooks(
         register_feedback_tool(ReadObservationTool(), observation_context),
         register_feedback_tool(ReadCliTool(), observation_context, external=True),
     ])
+    if workspace and options["bash_enabled"]:
+        from anthill.host.bash import BashTool
+        tools.register(*register_feedback_tool(
+            BashTool(store, workspace, options["bash_timeout_seconds"] * 1000),
+            lambda tx, case_id, actor: actor, external=True,
+        ))
     return {
         "validate_report": partial(admit_report, snapshot=snapshot),
         "tools": tools, "authorize": authorize, "resolve": resolve,

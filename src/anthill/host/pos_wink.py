@@ -78,6 +78,10 @@ def _receipts(tx, case_id, calls, actions, basis, available, by_id):
             action = {**action, "reason_code": reason}
         facts = action.get("runtime_facts") or {}
         payload = action_result(action) or {}
+        if action["name"] == "bash" and (key := lookup_key(call, action)):
+            fingerprint = key[1].hex()
+            result.append(Receipt(fingerprint, ("bash", fingerprint), repeat=key in basis.known_lookups))
+            continue
         changed = diagnostic_progress(action)
         if changed is not None:
             target = _id(identity)

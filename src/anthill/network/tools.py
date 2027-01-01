@@ -287,6 +287,14 @@ class ReadCliCapability:
         if not candidates:
             return None
         archive = self.store.raw_outputs(case_id)
+        if digest := tx.execution(case_id)[1].get("workspace_digest"):
+            for oid, observation in candidates.items():
+                acquisition = tx.acquisition(case_id, oid)
+                if (acquisition and acquisition.executor == "ctbench-workspace"
+                        and acquisition.acquisition_id.startswith(f"ctbench-workspace:{digest}:")
+                        and authorize_observation(case.task, observation)):
+                    feedback, facts = self._feedback(tx, observation, acquisition, snapshot)
+                    return feedback, dict(facts, adapter_calls=0, physical_reads=False, reused=True)
         for event in reversed(tx.diagnosis_events(case_id)):
             facts = static_facts(event, snapshot)
             if not facts:

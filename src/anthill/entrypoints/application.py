@@ -4,6 +4,7 @@ from asyncio import timeout, to_thread
 from time import time
 
 from anthill.agents.registry import AgentRoleRegistry
+from anthill.agents.workspace import WorkspaceConfig
 from anthill.case.records import CaseRecord
 from anthill.context.topology import topology_snapshot
 from anthill.contracts.errors import ContractViolation
@@ -44,7 +45,7 @@ class VerificationCaseApplication:
         wall_time_seconds=600, case_timeout_seconds=None, finalization_reserve_seconds=0, domain_store=None,
         allow_model_raw_output=False, model_factory=None, roles=None,
         root="diagnosis.scoping", inbox_capacity=None, max_concurrent_model_calls: int = 1,
-        pos_wink: str = "off", topology_mode: str = "adaptive",
+        pos_wink: str = "off", topology_mode: str = "adaptive", workspace=None,
     ):
         if topology_mode not in ("disabled", "passive", "adaptive"):
             raise ContractViolation("Invalid topology_mode")
@@ -54,9 +55,13 @@ class VerificationCaseApplication:
         self._quotas = dict(quotas)
         self._store = domain_store
         self._model_factory = model_factory
+        from os import environ
+        self._workspace = workspace or WorkspaceConfig.load(environ)
+        if self._workspace.workspace_enabled and not allow_model_raw_output:
+            raise ValueError("Workspace requires permission to disclose raw observations")
         self._roles = roles
         if model_factory is not None and roles is None:
-            self._roles = AgentRoleRegistry.from_package()
+            self._roles = AgentRoleRegistry.from_package(workspace=self._workspace)
         self._root = root
         self._allow_raw = allow_model_raw_output
         self._read_seconds = wall_time_seconds
@@ -95,6 +100,8 @@ class VerificationCaseApplication:
             raise ContractViolation("ACTIVE_DIAGNOSIS_REQUIRES_PROVIDER")
         model = self._model_factory(trace, self._roles)
         limits, budget = execution_limits(model, self._case_seconds, self._inbox_capacity, self._quotas)
+        if self._workspace != WorkspaceConfig():
+            limits["workspace"] = self._workspace.model_dump()
         limits["topology_mode"] = self._topology_mode
         if self._reserve_seconds:
             limits["finalization_reserve_seconds"] = self._reserve_seconds
@@ -154,6 +161,8 @@ class VerificationCaseApplication:
             return await to_thread(recover_diagnosis_trace, store, case_id, allow_model_raw_output=self._allow_raw)
         network = connected.with_raw_outputs(store.raw_outputs(case_id))
         epochs, _ = _deployment(network, inventory)
+        if WorkspaceConfig.model_validate(limits.get("workspace", {})) != self._workspace:
+            raise ContractViolation("WORKSPACE_CONFIGURATION_CHANGED")
         check_recovery(task, self._host_policy, model, limits, network.directory.devices)
         await run_diagnosis(
             store, case_id, network=network, check_output=validate_outputs,

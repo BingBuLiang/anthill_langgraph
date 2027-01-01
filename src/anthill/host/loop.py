@@ -1348,7 +1348,7 @@ def _new_batch_result(history, journal, actor, task_id, execution, *, include_re
             if status in {"FAILED", "UNCHANGED"}:
                 continue
             if key := lookup_key(call, event):
-                if key not in known:
+                if key not in known and (event["name"] != "bash" or event["runtime_facts"]["nonempty"]):
                     return True
                 unseen.discard(event["ordinal"])
             elif "feedback" in event and (
@@ -1696,7 +1696,7 @@ async def run_case(
     store, case_id, *, root, roles, invoke, authorize, resolve, project, limits, quotas,
     tools=None, retry=None, validate_report=None, admit_finish=None, budget=None,
     recover=False, recover_context=None, select_tools=None, measure=None,
-    max_concurrent_model_calls: int = 1, collect=None, sync_ledger=None,
+    max_concurrent_model_calls: int = 1, collect=None, sync_ledger=None, workspace=None,
 ):
     """Run one Case; an explicit restart safely continues its durable execution."""
     if type(max_concurrent_model_calls) is not int or max_concurrent_model_calls < 1:
@@ -1753,6 +1753,8 @@ async def run_case(
                         _quiescence(tx, case_id, owner, bounds)
                         continue
 
+                if workspace:
+                    await workspace.retire(rows)
                 # Resume durable prefixes first. Keep the original inline path for K=1.
                 if active or max_concurrent_model_calls == 1:
                     actor = active or ready[0]

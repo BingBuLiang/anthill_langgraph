@@ -198,7 +198,9 @@ async def _diagnose(
     base_url = config.get("OPENAI_BASE_URL")
     thinking = deepseek_thinking_enabled(config)
     readable_devices = frozenset(environment.command_catalog)
-    registered = roles or AgentRoleRegistry.from_package()
+    from anthill.agents.workspace import WorkspaceConfig
+    workspace = WorkspaceConfig.load(config)
+    registered = roles or AgentRoleRegistry.from_package(workspace=workspace)
     roles = AgentRoleRegistry(
         replace(registered.get(name), instructions=registered.get(name).instructions + _replay_guidance())
         for name in registered.ids()
@@ -234,7 +236,7 @@ async def _diagnose(
             excluded_fault_targets=frozenset(item.upper() for item in case.excluded_fault_devices),
         ),
         domain_store=store,
-        allow_model_raw_output=True, model_factory=backend, roles=roles,
+        allow_model_raw_output=True, model_factory=backend, roles=roles, workspace=workspace,
         quotas=quotas,
         case_timeout_seconds=case_timeout_seconds,
         finalization_reserve_seconds=getattr(args, "finalization_reserve_seconds", 0),

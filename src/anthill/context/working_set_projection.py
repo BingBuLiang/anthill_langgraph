@@ -63,7 +63,17 @@ def freeze(tx, case, actor, events, roles, authorize, *, expected=None):
             if (facts, access, batch) != (expected.facts, expected.access, expected.batch):
                 raise PermissionDenied("MODEL_INPUT_VIEW_CHANGED")
             return expected
-        return RequestSelection(facts, access, select(facts, K, access), batch)
+        choice = select(facts, K, access)
+        if not tx.execution(case)[1].get("workspace", {}).get("observation_body_projection", True):
+            # Preserve pending reads, explicit reuse and required evidence. Drop passive residence.
+            from dataclasses import replace
+            required = choice.pending_delivery | Ranges(span for event in facts.events if event.kind == "read"
+                                                        for span in (event.ranges & access.authorized).spans)
+            if "read_observation" not in roles.get(tx.instances(case)[actor]["capability"]).tool_tags:
+                required |= (facts.previous - access.recoverable) & access.authorized
+            choice = replace(choice, selected_ranges=required,
+                             protected_before=choice.protected_before & required)
+        return RequestSelection(facts, access, choice, batch)
     except Indeterminate as error:
         raise ContractViolation("CONTEXT_CHECKPOINT_INVALID") from error
 

@@ -9,6 +9,7 @@ from importlib.resources.abc import Traversable
 from types import MappingProxyType
 from typing import Self
 
+from anthill.agents.workspace import GUIDANCE, WorkspaceConfig
 from anthill.agents.models import AgentBlueprint, InvalidRoleConfiguration
 
 _REQUIRED_KEYS = {
@@ -36,14 +37,21 @@ class AgentRoleRegistry:
         self._roles = MappingProxyType(roles)
 
     @classmethod
-    def from_package(cls, *, subdirectory: str | None = None) -> Self:
+    def from_package(cls, *, subdirectory: str | None = None, workspace=WorkspaceConfig()) -> Self:
         """Load the top-level definitions or one explicitly selected subdirectory."""
         directory = files("anthill.agents").joinpath("definitions")
         if subdirectory is not None:
             if not re.fullmatch(r"[\w-]+", subdirectory):
                 raise InvalidRoleConfiguration("subdirectory must be a single directory name")
             directory = directory.joinpath(subdirectory)
-        return cls.from_directory(directory)
+        registered = cls.from_directory(directory)
+        disabled = set() if workspace.bash_enabled else {"bash"}
+        if not workspace.legacy_search_tools_enabled:
+            disabled.update(("search_observations", "search_evidence"))
+        def configure(role):
+            tags = tuple(tag for tag in role.tool_tags if tag not in disabled)
+            return replace(role, tool_tags=tags, instructions=role.instructions + (GUIDANCE if "bash" in tags else ""))
+        return cls(configure(registered.get(key)) for key in registered.ids())
 
     @classmethod
     def from_directory(cls, directory: Traversable) -> Self:

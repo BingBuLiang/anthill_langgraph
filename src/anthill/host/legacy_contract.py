@@ -151,7 +151,7 @@ def recovery_progress(event):
         return diagnostic_progress(event) is True
     if event["name"] in {
         "read_cli", "load_skill", "list_commands", "query_topology", "trace_path", "recall_context",
-        "search_evidence", "wait", "finish_diagnosis",
+        "search_evidence", "wait", "finish_diagnosis", "bash",
     }:
         return False
     if "feedback" in event and event["name"] in OBSERVATION_READ_ACTIONS | {"read_evidence"}:
@@ -211,6 +211,12 @@ def scoping_progress(event, *, by_id, seen, archive_intervals):
         return False
     name = event["name"]
     reset = False
+    if name == "bash":
+        key = lookup_key(None, event)
+        if not key or key in seen or not event["runtime_facts"]["nonempty"]:
+            return False
+        seen.add(key)
+        return True
     if "feedback" in event:
         from anthill.context.working_set_facts import feedback_material
 
@@ -287,7 +293,9 @@ def lookup_key(call, event):
         return None
     facts = event.get("runtime_facts") or {}
     status = result.get("status")
-    if name == "search_observations" and status in {"SUCCEEDED", "UNCHANGED"}:
+    if name == "bash" and status == "COMPLETED" and facts.get("stdout"):
+        value = (result["snapshot_id"], facts["stdout"])
+    elif name == "search_observations" and status in {"SUCCEEDED", "UNCHANGED"}:
         sources = facts.get("search_sources")
         matches = result.get("matches")
         if (not isinstance(sources, list) or not sources or not isinstance(matches, list)
@@ -316,6 +324,8 @@ def lookup_key(call, event):
 def verifier_action_fact(event, calls):
     """Return (accepted, key) for one action during repeated-verifier stall detection."""
     result = action_result(event)
+    if event["name"] == "bash" and (key := lookup_key(None, event)):
+        return True, ("REPEATED_SEARCH", key)
     if (event["name"] == "search_observations" and event["outcome"] == "EXECUTED"
             and isinstance(result, dict) and "feedback" in event
             and result.get("status") in {"SUCCEEDED", "UNCHANGED"}):

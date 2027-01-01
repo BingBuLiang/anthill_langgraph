@@ -41,46 +41,57 @@ async def run_diagnosis(
 ):
     if not callable(getattr(model, "measure", None)):
         raise ContractViolation("INPUT_COUNT_UNAVAILABLE")
-    hooks = runtime_hooks(check_output=check_output,
-        command_catalog=getattr(network, "command_catalog", None),
-        store=store, roles=roles,
-        read_seconds=read_seconds, topology_mode=limits.get("topology_mode", "disabled"),
-        decision_source=partial(
-            decision_inputs, allow_absent_content=getattr(model, "allows_absent_content", False),
-        ),
-        allow_model_raw_output=allow_model_raw_output,
-        read_gateway=lambda active_case, observations, initiator: network.gateway(
-            case_id=active_case.case_id, observations=observations,
-            authorize=partial(ReadPermissionPolicy.for_task(active_case.task).check, active_case.task),
-            initiator=initiator,
-        ),
-    )
-    model.validate_input = lambda wire: validate_runtime_input(
-        store, case_id, wire, hooks["resolve"], hooks["authorize"], project=hooks["project"],
-    )
-    if initial is not None:
-        if allow_model_raw_output:
-            limits["allow_model_raw_output"] = True
-        persist_initial(
-            store, *initial, initialize=lambda tx: start(
-                tx, case_id, root, roles, hooks["authorize"], limits, quotas, budget=budget,
+    from anthill.host.workspace import case_workspace
+    async with case_workspace(store, case_id, network, limits, initial) as workspace:
+        hooks = runtime_hooks(check_output=check_output, workspace=workspace,
+            options=limits.get("workspace", {}),
+            command_catalog=getattr(network, "command_catalog", None),
+            store=store, roles=roles,
+            read_seconds=read_seconds, topology_mode=limits.get("topology_mode", "disabled"),
+            decision_source=partial(
+                decision_inputs, allow_absent_content=getattr(model, "allows_absent_content", False),
+            ),
+            allow_model_raw_output=allow_model_raw_output,
+            read_gateway=lambda active_case, observations, initiator: network.gateway(
+                case_id=active_case.case_id, observations=observations,
+                authorize=partial(ReadPermissionPolicy.for_task(active_case.task).check, active_case.task),
+                initiator=initiator,
             ),
         )
-        trace.store = store
-        trace.events.clear()
-    return await run_case(
-        store, case_id, root=root, roles=roles, invoke=model.invoke,
-        measure=model.measure, limits=limits, quotas=quotas,
-        budget=budget, recover=recover, max_concurrent_model_calls=max_concurrent_model_calls,
-        admit_finish=partial(admit_finish, check_output=check_output, topology_basis=lambda tx: topology_snapshot(
-            tx, case_id, allow_model_raw_output,
-        )[1].citation_basis()),
-        recover_context=(
-            (lambda tx, case: tx.record(case, kind="runtime_epochs", **epochs.model_dump()))
-            if recover else None
-        ),
-        **hooks,
-    )
+        def validate(wire):
+            validate_runtime_input(
+                store, case_id, wire, hooks["resolve"], hooks["authorize"], project=hooks["project"],
+            )
+            if workspace and limits["workspace"]["bash_enabled"]:
+                from json import dumps
+                agent = workspace.agent(wire["instance_handle"])
+                topology = wire["projection"].get("topology", {})
+                (agent.topology / "current.json").write_text(dumps(topology, ensure_ascii=False))
+
+        model.validate_input = validate
+        if initial is not None:
+            if allow_model_raw_output:
+                limits["allow_model_raw_output"] = True
+            persist_initial(
+                store, *initial, initialize=lambda tx: start(
+                    tx, case_id, root, roles, hooks["authorize"], limits, quotas, budget=budget,
+                ),
+            )
+            trace.store = store
+            trace.events.clear()
+        return await run_case(
+            store, case_id, root=root, roles=roles, invoke=model.invoke,
+            measure=model.measure, limits=limits, quotas=quotas,
+            budget=budget, recover=recover, max_concurrent_model_calls=max_concurrent_model_calls,
+            admit_finish=partial(admit_finish, check_output=check_output, topology_basis=lambda tx: topology_snapshot(
+                tx, case_id, allow_model_raw_output,
+            )[1].citation_basis()),
+            recover_context=(
+                (lambda tx, case: tx.record(case, kind="runtime_epochs", **epochs.model_dump()))
+                if recover else None
+            ),
+            workspace=workspace, **hooks,
+        )
 
 
 def execution_limits(model, seconds, inbox_capacity, quotas):

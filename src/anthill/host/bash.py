@@ -1,0 +1,199 @@
+"""One lazy Docker stdio session per Agent instance. No local execution path."""
+
+import asyncio
+import json
+import os
+from uuid import uuid4
+
+from pydantic import Field, StrictInt
+
+from anthill.tools import ToolInput
+
+FLAGS = (
+    "--rm",
+    "--pull=never",
+    "--network=none",
+    "--read-only",
+    "--user=10001:10001",
+    "--cap-drop=ALL",
+    "--security-opt=no-new-privileges",
+    "--memory=1g",
+    "--cpus=2",
+    "--pids-limit=128",
+)
+IMAGE = "anthill-bash-worker"
+
+
+async def docker(*args, check=True):
+    process = await asyncio.create_subprocess_exec(
+        "docker",
+        *args,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=None if check else asyncio.subprocess.DEVNULL,
+    )
+    if await asyncio.wait_for(process.wait(), 15) and check:
+        raise RuntimeError("Docker operation failed")
+
+
+class Worker:
+    def __init__(self, workspace):
+        self.workspace = workspace
+        self.name = "anthill-" + uuid4().hex
+        self.topology = workspace.base / self.name
+        self.topology.mkdir()
+        self.lock = asyncio.Lock()
+        self.process = None
+        self.volume = False
+
+    async def start(self):
+        # Pin a bounded local tmpfs across worker crashes. The holder runs only sleep,
+        # without observations, credentials, or access to any other instance.
+        if not self.volume:
+            await docker(
+                "volume",
+                "create",
+                "--driver=local",
+                "--opt=type=tmpfs",
+                "--opt=device=tmpfs",
+                "--opt=o=size=128m,uid=10001,gid=10001,mode=0700,nodev,nosuid",
+                self.name,
+            )
+            self.volume = True
+            await docker(
+                "run",
+                *FLAGS,
+                "-d",
+                "--name",
+                self.name + "-hold",
+                "--entrypoint=sleep",
+                "-v",
+                self.name + ":/keep:ro",
+                IMAGE,
+                "infinity",
+            )
+        mounts = []
+        for path in (
+            self.workspace.root,
+            self.workspace.base / "inventory",
+            self.workspace.base / "skills",
+            self.topology,
+        ):
+            target = "topology" if path == self.topology else path.name
+            mounts.extend(
+                ["--mount", f"type=bind,source={path},target=/workspace/{target},readonly"]
+            )
+        self.process = await asyncio.create_subprocess_exec(
+            "docker",
+            "run",
+            *FLAGS,
+            "--name",
+            self.name,
+            "-i",
+            "--tmpfs=/tmp:rw,nosuid,nodev,size=128m",
+            *mounts,
+            "-v",
+            self.name + ":/workspace/work",
+            "--workdir=/workspace/observations",
+            IMAGE,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            limit=1024 * 1024,
+            env={
+                k: os.environ[k]
+                for k in ("HOME", "PATH", "DOCKER_HOST", "DOCKER_CONTEXT")
+                if k in os.environ
+            },
+        )
+        async with asyncio.timeout(20):
+            info = await self.receive()
+            if not info.get("ready"):
+                raise RuntimeError("Docker worker failed to initialize")
+            return info
+
+    async def receive(self):
+        line = await self.process.stdout.readline()
+        if not line:
+            raise RuntimeError("Docker worker stopped")
+        return json.loads(line)
+
+    async def run(self, command, timeout_ms=30000, store=None):
+        async with self.lock:
+            if store:
+                with store.transaction(write=False) as tx:
+                    self.workspace.sync(tx)
+            snapshot = self.workspace.version
+            request = dict(id=uuid4().hex, command=command, timeout_ms=timeout_ms)
+            try:
+                if self.process is None:
+                    await self.start()
+                async with asyncio.timeout(timeout_ms / 1000 + 6):
+                    self.process.stdin.write(json.dumps(request).encode() + b"\n")
+                    await self.process.stdin.drain()
+                    result = await self.receive()
+                    if result.get("id") != request["id"] or "error" in result:
+                        raise RuntimeError("Invalid Docker worker response")
+                    if snapshot != self.workspace.version:
+                        raise RuntimeError("Workspace updated during execution")
+                    return dict(result, snapshot_id=snapshot)
+            except (asyncio.CancelledError, TimeoutError, ValueError, RuntimeError, OSError):
+                await self.stop()
+                raise
+
+    async def stop(self):
+        if self.process is not None:
+            self.process.stdin.close()
+            await docker("rm", "-f", self.name, check=False)
+            await asyncio.wait_for(self.process.wait(), 10)
+            self.process = None
+
+    async def close(self):
+        await self.stop()
+        if self.volume:
+            await docker("rm", "-f", self.name + "-hold", check=False)
+            await docker("volume", "rm", self.name)
+            self.volume = False
+
+
+class BashInput(ToolInput):
+    command: str = Field(min_length=1)
+    timeout_ms: StrictInt = Field(default=30000, ge=100, le=120000)
+
+
+class BashTool:
+    name = "bash"
+    description = (
+        "Execute Bash in authorized read-only observations. "
+        "Save private files under /workspace/work."
+    )
+    input_model = BashInput
+    foldable = True
+
+    def __init__(self, store, workspace, timeout):
+        self.store, self.workspace, self.timeout = store, workspace, timeout
+
+    def execute(self, arguments, actor):
+        request = BashInput.model_validate(arguments)
+        timeout = request.timeout_ms if "timeout_ms" in arguments else self.timeout
+
+        async def perform():
+            return await self.workspace.agent(actor).run(request.command, timeout, self.store)
+
+        def commit(tx, value, error):
+            if error:
+                return {
+                    "status": "FAILED",
+                    "message": "Bash interrupted. Check workspace before retrying.",
+                }
+            failed = value["timed_out"] or value["aborted"] or value["signal"]
+            feedback = {
+                key: value[key]
+                for key in ("output", "exit_code", "truncated", "timed_out", "snapshot_id")
+            }
+            feedback["status"] = "FAILED" if failed else "COMPLETED"
+            facts = {
+                key: value[key]
+                for key in ("stdout", "stderr", "nonempty", "duration_ms", "signal", "aborted")
+            }
+            return feedback, dict(facts, scan_scope="unknown")
+
+        return perform, commit

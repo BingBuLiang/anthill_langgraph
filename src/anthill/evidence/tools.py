@@ -184,6 +184,48 @@ class RecordEvidenceTool:
         return _execute(self.input_model, arguments, context.evidence.record)
 
 
+class WorkspaceEvidence(RecordEvidence):
+    observation_id: ObservationId | None = None
+    path: str | None = None
+    snapshot_id: str | None = None
+    purpose: str | None = None
+
+
+class WorkspaceEvidenceTool(RecordEvidenceTool):
+    input_model = WorkspaceEvidence
+    description = RecordEvidence.__doc__ + (
+        " Supply exactly one of observation_id or path (DEVICE/FILE.txt relative to observations, stdout only)."
+        " For changing captures supply snapshot_id from the corresponding Bash result."
+    )
+
+    def __init__(self, workspace):
+        self.workspace = workspace
+
+    def execute(self, arguments, context):
+        access = context.evidence
+
+        def record(request):
+            if (request.path is None) == (request.observation_id is None):
+                return ToolFeedback(status="FAILED", message="Supply exactly one of path or observation_id.")
+            if request.path is not None:
+                if not access.enabled or request.stream != "stdout":
+                    return ToolFeedback(status="FAILED", message="Workspace paths require authorized stdout.")
+                try:
+                    oid = self.workspace.resolve(access.tx, request.path, request.snapshot_id, request.line_ranges)
+                except (OSError, UnicodeError):
+                    return ToolFeedback(status="FAILED", message="Original capture unavailable.")
+                except ValueError as exc:
+                    return ToolFeedback(status="FAILED", message=str(exc))
+                if not request.line_ranges:
+                    return RecordFeedback(status="UNCHANGED", evidence_refs=[], message="No lines selected.")
+                request = request.model_copy(update={"observation_id": oid})
+            elif request.snapshot_id is not None:
+                return ToolFeedback(status="FAILED", message="Use snapshot_id only with path.")
+            return access.record(request)
+
+        return _execute(self.input_model, arguments, record)
+
+
 class ReadEvidenceTool:
     name = "read_evidence"
     description = "Read the exact original lines of an authorized Evidence ID into working context."

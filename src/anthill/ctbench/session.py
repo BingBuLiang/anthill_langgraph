@@ -103,6 +103,7 @@ class CTBenchSession:
     command_catalog: dict[str, tuple[str, ...]]
     raw_outputs: RawOutputStore | None = None
     replay_platforms: dict[str, str] = field(default_factory=dict)
+    capture_root: Path | None = None
 
     @property
     def identity(self) -> str:
@@ -217,6 +218,7 @@ class CTBenchEnvironment:
     question_number: int
     command_catalog: dict[str, tuple[str, ...]]
     replay_platforms: dict[str, str] = field(default_factory=dict)
+    capture_root: Path | None = None
 
     def __post_init__(self) -> None:
         if type(self.question_number) is not int or self.question_number < 1:
@@ -239,7 +241,7 @@ class CTBenchEnvironment:
             device not in catalog or platform != PLATFORM for device, platform in platforms.items()
         ):
             raise ValueError(f"Invalid platform metadata in {manifest}")
-        return cls(client, number, catalog, replay_platforms=platforms)
+        return cls(client, number, catalog, replay_platforms=platforms, capture_root=directory)
 
     @property
     def command_examples(self) -> tuple[str, ...]:
@@ -276,5 +278,5 @@ class CTBenchEnvironment:
             self.client, DeviceDirectory(
                 f"ctbench-q{number}", frozenset(names),
             ), names, NetworkSnapshot(source, source), number, self.command_catalog,
-            replay_platforms=self.replay_platforms,
+            replay_platforms=self.replay_platforms, capture_root=self.capture_root,
         )

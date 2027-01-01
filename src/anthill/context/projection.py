@@ -614,6 +614,8 @@ def project_context(tx, case_id: str, actor: str, history, *, events, snapshot, 
     def presentation():
         output.pop("_allowed_ranges", None)
         blocked = output.pop("_budget_gaps", {})
+        if not tx.execution(case_id)[1].get("workspace", {}).get("observation_summary_projection", True):
+            output.pop("observation_summary", None)
         view = present(output, units, boundary)
         if view.get("evidence_index"):
             pins = set(view["material_refs"])
