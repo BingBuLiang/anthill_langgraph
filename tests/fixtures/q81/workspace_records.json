@@ -1,0 +1,105 @@
+{
+  "graph": {
+    "hypotheses": [
+      {
+        "ref": "H1@1",
+        "created_by": "A2",
+        "mechanism": "Site3-ServerLeaf-01 Vbdif40 is configured with ip address 30.1.4.1 255.255.0.0 (/16) instead of the intended /24 (peer Leaf-PC Vlanif40 is 30.1.4.10/24 and all parallel Vbdif10/20/30/60 are /24). Because the /16 covers 30.1.0.0/16, the vpn4 routing table on ServerLeaf installs a Direct 30.1.0.0/16 on Vbdif40, and ServerLeaf exports that 30.1.0.0/16 as its vpn4 EVPN IP-prefix route. The Leaf-PC reaches vpn4 via 30.1.4.1 (default gateway) and ServerLeaf also advertises a BGP default 0.0.0.0/0 from vpn4 upstream (BoardLeaf->FW), so traffic to 40.1.1.20 must traverse the ServerLeaf/BoardLeaf/Intranet-LAN/FW path where the mis-scoped 30.1.0.0/16 is installed at BoardLeaf vpn4 (via VXLAN to 3.1.2.1) and at Core/FW (for 30.1.4.0/24 static to 30.1.6.49). If the /16 is learned on the outbound path it can be the more specific path chosen over 0.0.0.0/0 at nodes that should forward 40.1.1.20 toward the firewall/core, causing the packet to be routed back to ServerLeaf (a loop).",
+        "fault_targets": [
+          "SITE3-SERVERLEAF-01"
+        ],
+        "rationale": "Observed facts: Site3-ServerLeaf-01 Vbdif40 = 30.1.4.1/16 (E170,E171) and vpn4 routing table has Direct 30.1.0.0/16 on Vbdif40 plus 30.1.4.1/32 (E174); ServerLeaf vpn4 has default 0.0.0.0/0 IBGP via 3.1.5.1 (E174 line 9). BoardLeaf vpn4 has 0.0.0.0/0 static via 30.1.6.50 (Vbdif9040) and 30.1.0.0/16 IBGP via 3.1.2.1 (VXLAN) — i.e. it learns the /16 from ServerLeaf. ServerLeaf BGP vpn4 exports 30.1.0.0/16 (display_bgp_vpnv4 lines 25,75). Inference: /16 is a config error (mask mismatch) vs all other Site3 subnets /24, and the 30.1.0.0/16 covers 30.1.1.0..30.1.3.0/24 too, potentially hijacking other tenants' traffic and/or creating a routing loop for 40.1.1.20. Uncertain: whether forwarding for 40.1.1.20 actually hits this /16 (the /16 is in vpn4; BoardLeaf's vpn4 also has a 0.0.0.0/0 static to 30.1.6.50 and 30.1.6.48/28 direct; the /16 is more specific than 0/0 but less specific than 30.1.6.48/28). Whether the correct intended mask is /24 (parallel config) must be confirmed."
+      },
+      {
+        "ref": "H2@1",
+        "created_by": "A2",
+        "mechanism": "Site2-Leaf-S-01-B and Site2-Leaf-S-02-B set `ospf network-type p2p` on the interfaces facing Site2-ServerLeaf-01-B / -02-B (GE1/0/2, GE1/0/3 of each Leaf-S-B), while the ServerLeaf-B peers keep the default broadcast network type on the same links (GE1/0/0, GE1/0/1 of each ServerLeaf-B; OSPF peer shows State=Init, DR=None, BDR=None, MTU=65535). The mismatched network type keeps the OSPF adjacencies in Init, so the ServerLeaf-B loopbacks 14.1.2.x and the ServerLeaf-B EVPN/BGP sessions (peers 14.1.1.1/14.1.1.2 via LoopBack0) never come up. Consequently Site2-BoardLeaf-01-B (and 02-B) never learn the vpn1 prefix 40.1.1.0/24 or 40.1.1.20/32 from the ServerLeaf-B EVPN IRB, keep only a static default 0.0.0.0/0 via 40.1.6.2 (Site2-FW-03 vpn1 VRRP VIP), while Site2-FW-03/FW-02 route 40.1.1.0/24 statically back to 40.1.6.1 (Site2-BoardLeaf-01-B VRRP VIP) — a Layer-3 loop, so 40.1.1.20 is unreachable from Site2-FW-03/FW-02 and from Site3.",
+        "fault_targets": [
+          "SITE2-LEAF-S-01-B",
+          "SITE2-LEAF-S-02-B",
+          "SITE2-SERVERLEAF-01-B",
+          "SITE2-SERVERLEAF-02-B"
+        ],
+        "rationale": "Observed: Site2-ServerLeaf-02-B and -01-B OSPF peers on 192.168.5.x are Init (E202, and 01-B likewise); Site2-Leaf-S-01-B GE1/0/2/GE1/0/3 carry `ospf network-type p2p` (E203) while ServerLeaf-02-B GE1/0/0/GE1/0/1 have no such setting (E204); Site2-BoardLeaf-01-B vpn1 RIB has only 0.0.0.0/0 static via 40.1.6.2 plus 40.1.6.0/28 direct (E205) and no 40.1.1.0/24; Site2-FW-03 has 40.1.1.0/24 static via 40.1.6.1 (E206) which is BoardLeaf-01-B's VRRP VIP (display_vrrp_verbose Vbdif8023 VRID1 Master 40.1.6.1); BoardLeaf-01-B EVPN IP-prefix routes for 34:x are all self-originated (next hop 0.0.0.0), none learned from ServerLeaf-B. Inference: without OSPF the BGP EVPN session to RRs 14.1.1.x cannot establish, so the server-leaf IRB prefixes never reach BoardLeaf-01-B and traffic to 40.1.1.20 bounces between BoardLeaf-01-B and FW-03 (L3 loop) instead of reaching Site2-ServerLeaf-02-B. Uncertain: whether the correct fix is to remove p2p on Leaf-S-B or add it on ServerLeaf-B; whether the A-side Site2 fabric is the intended forward path to 40.1.1.20 (Site2-Intranet-LAN-01 reaches 40.1.1.0/24 via Site2-FW-02/03 only, so the B-side is the only path); and whether 40.1.1.20's gateway is truly Site2-ServerLeaf-02-B Vbdif10 40.1.1.1 (yes per display_arp of Site2-Leaf-PC-02-B)."
+      }
+    ],
+    "claims": [
+      {
+        "ref": "C1@1",
+        "created_by": "A3",
+        "statement": "Site3-ServerLeaf-01 vpn4 routing table installs 30.1.0.0/16 as Direct on Vbdif40, alongside 0.0.0.0/0 IBGP via 3.1.5.1 (VXLAN) with preference 255."
+      },
+      {
+        "ref": "C2@1",
+        "created_by": "A3",
+        "statement": "No node on the intended 30.1.4.10 -> 40.1.1.20 forwarding path (Leaf-PC, ServerLeaf vpn4, BoardLeaf vpn4, Intranet-LAN public table, FW-01 public table) contains a 30.1.0.0/16 route that overlaps or competes with 40.1.1.0/24, so the /16 cannot misdirect 40.1.1.20 traffic at any of these nodes."
+      }
+    ],
+    "relations": [
+      {
+        "ref": "rel:1",
+        "source": "E170",
+        "target": "H1@1",
+        "relation": "GROUNDS",
+        "reason": null,
+        "created_by": "A2"
+      },
+      {
+        "ref": "rel:2",
+        "source": "E171",
+        "target": "H1@1",
+        "relation": "GROUNDS",
+        "reason": null,
+        "created_by": "A2"
+      }
+    ],
+    "history": [],
+    "pending": [
+      {
+        "hypothesis": "H2@1",
+        "verifier": "A4"
+      }
+    ],
+    "reports": [
+      {
+        "hypothesis": "H1@1",
+        "verifier": "A3",
+        "coverage": "FULL_MECHANISM",
+        "verdict": "REFUTED",
+        "claims": [
+          "C9@1",
+          "C10@1",
+          "C11@1",
+          "C12@1",
+          "C13@1",
+          "C14@1",
+          "C15@1",
+          "C16@1",
+          "C6@1"
+        ],
+        "applicable": true
+      }
+    ]
+  },
+  "devices": [
+    "ACCESS-PC-01",
+    "CORE-MCE-02",
+    "SITE1-LEAF-S-01",
+    "SITE2-LEAF-S-01",
+    "SPINE-02"
+  ],
+  "catalog": [
+    {
+      "skill_id": "diagnostic.acl",
+      "summary": "ACL entry order, attachment, consumer actions and counter scope."
+    },
+    {
+      "skill_id": "diagnostic.l2_adjacency",
+      "summary": "LLDP, VLAN membership, and local L2 encapsulation semantics and their evidentiary limits."
+    },
+    {
+      "skill_id": "diagnostic.srv6",
+      "summary": "SRv6 policy and local SID observations and their applicability to traffic."
+    }
+  ]
+}

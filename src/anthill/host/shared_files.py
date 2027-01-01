@@ -4,6 +4,21 @@ import json
 from html import escape
 
 
+def records_json(data):
+    """Keep each record and its references on one grep-friendly line."""
+    compact = json.JSONEncoder(ensure_ascii=False, separators=(",", ":")).encode
+
+    def render(value):
+        if isinstance(value, list) and value:
+            return "[\n" + ",\n".join(map(compact, value)) + "\n]"
+        if isinstance(value, dict) and any(isinstance(v, (dict, list)) for v in value.values()):
+            fields = (compact(key) + ":" + render(item) for key, item in value.items())
+            return "{\n" + ",\n".join(fields) + "\n}"
+        return compact(value)
+
+    return render(data).encode()
+
+
 def table_line(values):
     cells = [
         escape(str(v)).replace("|", "&#124;").replace("\n", " ").replace("\r", " ") for v in values
@@ -42,7 +57,7 @@ class SharedFiles:
         self.mounts.add(folder)
 
     def write_json(self, name, data):
-        self.publish(f"{name}.json", json.dumps(data, ensure_ascii=False, indent=2).encode())
+        self.publish(f"{name}.json", records_json(data))
 
     def publish(self, filename, body):
         path = self.root / filename

@@ -1,6 +1,5 @@
 """Case-private filesystem view. Only Host-selected captures can become sources."""
 
-import json
 import re
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -10,6 +9,7 @@ from tempfile import TemporaryDirectory
 
 from anthill.evidence.observations import ObservationRecord, RawOutputRef, captured_line_count
 from anthill.host.policy import authorize_observation
+from anthill.host.shared_files import records_json
 from anthill.network.acquisition import AcquisitionResult, classify_origin
 from anthill.network.errors import cli_output_status
 from anthill.network.reads import ReadRequest
@@ -256,12 +256,12 @@ async def case_workspace(store, case_id, network, limits, initial, directory=Non
             elif limits.get("workspace_digest") != workspace.version:
                 raise ValueError("Static workspace changed during recovery")
         devices = workspace.base / "inventory" / "devices.json"
-        devices.write_text(json.dumps(sorted(task.readable_devices)))
+        devices.write_bytes(records_json(sorted(task.readable_devices)))
         devices.chmod(0o444)
         from anthill.knowledge.skills import DEFAULT_SKILL_REGISTRY
 
         catalog = workspace.base / "skills" / "catalog.json"
-        catalog.write_text(json.dumps(DEFAULT_SKILL_REGISTRY.catalog()))
+        catalog.write_bytes(records_json(DEFAULT_SKILL_REGISTRY.catalog()))
         catalog.chmod(0o444)
         yield workspace
     finally:

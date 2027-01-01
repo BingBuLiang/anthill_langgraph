@@ -1,13 +1,12 @@
 """Case-wide read-only topology files. Only domain tools grant evidence and pins."""
 
-import json
-
 from anthill.host.exceptions import BudgetExceeded
 from anthill.host.functional_markdown import functional_markdown
 from anthill.host.logical_updates import annotate, contributions, supplement
 from anthill.host.physical import handoff_overview, restore_physical
 from anthill.host.policy import authorized_stdout
 from anthill.host.shared_files import SharedFiles, observation_paths
+from anthill.host.shared_files import records_json as topology_json
 from anthill.topology.derived import format_logical_refs
 from anthill.topology.expansion.layer2 import vlan_hints
 from anthill.topology.expansion.protocols import interface_scopes, scoped_vrrp_groups
@@ -125,21 +124,6 @@ def _index(tx, case, workspace):
             collected_at=row.collected_at.isoformat(),
         )
     return dict(snapshot_id=workspace.version, observations=entries)
-
-
-def topology_json(data):
-    """Keep each topology record and its references on one grep-friendly line."""
-    compact = json.JSONEncoder(ensure_ascii=False, separators=(",", ":")).encode
-
-    def render(value):
-        if isinstance(value, list) and value:
-            return "[\n" + ",\n".join(map(compact, value)) + "\n]"
-        if isinstance(value, dict) and any(isinstance(v, (dict, list)) for v in value.values()):
-            fields = (compact(key) + ":" + render(item) for key, item in value.items())
-            return "{\n" + ",\n".join(fields) + "\n}"
-        return compact(value)
-
-    return render(data).encode()
 
 
 class TopologyFiles:
