@@ -2,16 +2,55 @@
 
 import argparse
 import json
+from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
 
 import httpx
 from replay_scoping import run_offline
 
+from anthill.host.bash import Worker
 from anthill.host.grounding import received_content
 from anthill.infrastructure.agent_backends.messages_mock import completion
 from anthill.infrastructure.storage.sqlite_store import SQLiteDomainStore
 from scripts.dsh_trace import export
+
+
+def docker_replay(commands, actions, *, truncate=None):
+    # Old runs lack access events. Only re-execute the two reviewed sequences in
+    # Docker. Never execute an arbitrary command from a supplied archive.
+    if sha256(json.dumps(commands).encode()).hexdigest() not in {
+        "6dce436a8aeef346ed40e72a793a23a1254616c72a72cad420228ef7c291c1dd",
+        "3820bd7aececec0c9c82207b9329c915bec4d1888e8a8416f74b434701333d85",
+    }:
+        raise ValueError("Unreviewed command sequence")
+    run = Worker.run
+    matched = []
+
+    async def recorded(worker, command, *args, **kwargs):
+        i = len(matched)
+        if command != commands[i]:
+            raise ValueError("Unexpected replay command")
+        fresh = await run(worker, command, *args, **kwargs)
+        value = {**actions[i]["feedback"], **actions[i]["runtime_facts"]}
+        same = all(
+            fresh[k] == value[k]
+            for k in (
+                "snapshot_id",
+                "stdout",
+                "stderr",
+                "exit_code",
+                "truncated",
+                "output",
+            )
+        )
+        matched.append(same)
+        value["accessed"] = fresh.get("accessed") if same else None
+        if truncate == i + 1:
+            value["truncated"] = True
+        return value
+
+    return recorded, matched
 
 
 def replay(trace, question, mode):
@@ -26,17 +65,9 @@ def replay(trace, question, mode):
     assert len(commands) == len(actions) == 19
     directory = Path(".workspace") / f"offline-receipts-{mode}-{uuid4().hex[:8]}-Q1"
     requests = []
-    executed = 0
-
-    async def recorded(worker, command, *args, **kwargs):
-        nonlocal executed
-        assert command == commands[executed]
-        action = actions[executed]
-        executed += 1
-        value = {**action["feedback"], **action["runtime_facts"]}
-        if mode == "truncated" and executed == 5:
-            value["truncated"] = True
-        return value
+    recorded, matched = docker_replay(
+        commands, actions, truncate=5 if mode == "truncated" else None
+    )
 
     def model(request):
         body = json.loads(request.content)
@@ -61,10 +92,10 @@ def replay(trace, question, mode):
     print(
         mode,
         len(requests),
-        executed,
+        sum(matched),
         [e.get("reason_code") or e["feedback"]["status"] for e in writes],
     )
-    assert len(requests) == 30 and executed == 19
+    assert len(requests) == 30 and len(matched) == 19
     assert len(writes) == 8
     assert sum(e["name"] == "read_evidence" for e in calls) == (0 if mode == "no-read" else 2)
     with SQLiteDomainStore(directory / "state.sqlite3", read_only=True).transaction(

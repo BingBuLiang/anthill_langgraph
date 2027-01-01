@@ -53,7 +53,8 @@ def assignment(task, role, messages, initial):
             "Deliver the smallest supported physical topology for the reported symptoms. "
             "When device identities, ports or links are confirmed, use record_evidence with "
             "original line ranges, then record_topology before expanding to another segment. "
-            "Use query_topology to review the recorded nodes and links before citing their IDs. "
+            "Hand off IDs confirmed by your topology writes directly. Use query_topology "
+            "only to review details or refresh stale IDs. "
             "Hand off to GDA as soon as this physical scope suffices. Leave protocol behavior, "
             "configuration comparisons for fault diagnosis and causal analysis to GDA."
             if initial
@@ -70,6 +71,21 @@ def assignment(task, role, messages, initial):
     return dict(symptoms=symptoms, assignment=goal, messages=messages)
 
 
+def _written_rows(tx, case, event):
+    """Freeze changed entities inside the write transaction, including partial successes."""
+    feedback = event.get("feedback", {})
+    if event["outcome"] != "EXECUTED" or feedback.get("status") not in ("UPDATED", "PARTIAL"):
+        return None
+    rows = tx.topology(case).citation_basis()
+    pins = {}
+    for kind, field in (("node", "nodes"), ("edge", "relations")):
+        for name in feedback.get(field) or []:
+            key = entity_ref(kind, name)
+            if row := rows.get(key):
+                pins[f"{key}@{topology_version(row)}"] = row
+    return pins or None
+
+
 class HarnessTools:
     """Bind SDK callbacks to an existing active Case. One ordered batch per decision."""
 
@@ -82,6 +98,7 @@ class HarnessTools:
         self.subset = subset
         self.seen = set()
         self.stalled = {}
+        self.written = {}
 
     def prepare(self, role):
         self.role = role
@@ -231,6 +248,7 @@ class HarnessTools:
             refs = []
             bodies = []
             topology = {"nodes": [], "edges": []}
+            written = self.written.get(self.actor, {}).copy()
             results = []
             if not self.previous:
                 if self.prompt != messages[-1]["content"][0].get("text"):
@@ -254,9 +272,14 @@ class HarnessTools:
                 ):
                     raise ContractViolation("TOOL_RESULT_NOT_DELIVERED")
                 acknowledged.append([self.turn, i])
+                if name in ("record_topology", "correct_topology") and pin:
+                    # The ID acknowledgement authorizes handoff only. No detail receipt.
+                    tx.record(self.case, kind="topology_archived", entities=pin)
+                    for version in pin:
+                        written[version.rpartition("@")[0]] = version
+                    continue
                 if name == "bash" and pin:
-                    command, facts = pin
-                    for body in self.hooks["bash_windows"](tx, command, expected, facts):
+                    for body in self.hooks["bash_windows"](tx, expected, pin):
                         ref = body["material_ref"]
                         if ref not in refs:
                             refs.append(ref)
@@ -293,6 +316,8 @@ class HarnessTools:
                     basis["presentation"]["resident"].append(
                         [source.observation_id, span.stream, left, right, pin]
                     )
+            if written:
+                basis["handoff_pins"] = sorted(written.values())
             tx.record(
                 self.case,
                 kind="invoked",
@@ -332,7 +357,8 @@ class HarnessTools:
             record_reply(tx, self.case, self.actor, turn, reply)
             if not reply.get("tool_calls"):
                 tx.end_turn(self.case, turn)
-            return selected, refs
+        self.written[self.actor] = written
+        return selected, refs
 
     async def invoke(self, calls, ordinal, wire):
         self.reminder = None
@@ -359,6 +385,7 @@ class HarnessTools:
             self.seen.update(new_refs)
             self.progressed = bool(selected or new_refs)
         turn = self.turn
+        receipt = None
         with self.store.transaction() as tx:
             if self.handoff and (denied or len(calls) != 1):
                 # Never dispatch any part of an invalid forced batch. One model response
@@ -400,6 +427,8 @@ class HarnessTools:
                         for k in ("authorize", "resolve", "tools", "validate_report")
                     },
                 )
+                if name in ("record_topology", "correct_topology"):
+                    receipt = _written_rows(tx, self.case, event)
         if isinstance(event, tuple):
             run, commit = event
             value = await run()
@@ -410,10 +439,14 @@ class HarnessTools:
         with self.store.transaction() as tx:
             if last:
                 tx.end_turn(self.case, turn)
-            receipt = None
             feedback = event.get("feedback", {})
             if name == "bash" and "bash_windows" in self.hooks and event.get("runtime_facts"):
-                receipt = (args["command"], event["runtime_facts"])
+                receipt = event["runtime_facts"]
+            if name == "handoff" and event["outcome"] == "ACCEPTED":
+                sent = message_view(tx.message(self.case, event["message_id"]))
+                feedback = dict(outcome="ACCEPTED", transferred=True,
+                                accepted_references=sent.get("references", []),
+                                excluded_references=event.get("detail", []))
             if name == "read_evidence" and "text" in feedback:
                 receipt = feedback["evidence_id"]
             if name in ("update_hypothesis", "update_claim") and feedback.get("status") in (
@@ -464,6 +497,9 @@ class HarnessTools:
             for k, v in event.items()
             if k in ("outcome", "request_id", "delivery_status", "transferred")
         }
+        if name == "handoff" and event["outcome"] == "REJECTED":
+            output.update(transferred=False, accepted_references=[],
+                          excluded_references=event.get("detail", []))
         output = {**output, **correction}
         self.previous.append((call_id, name, output, receipt, denied))
         return output

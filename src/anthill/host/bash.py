@@ -226,6 +226,6 @@ class BashTool:
                 key: value[key]
                 for key in ("stdout", "stderr", "nonempty", "duration_ms", "signal", "aborted")
             }
-            return feedback, dict(facts, scan_scope="unknown")
+            return feedback, dict(facts, scan_scope="unknown", accessed=value.get("accessed"))
 
         return perform, commit

@@ -1,111 +1,94 @@
-"""Recognize lossless Bash displays only. Never execute or rewrite a command."""
+"""Match acknowledged SDK output to original bytes. No command or shell syntax input."""
 
 import re
 from hashlib import sha256
+from io import BytesIO
 
 from anthill.evidence.anchors import window_ref
 from anthill.evidence.raw_outputs import MAX_CAPTURE_BYTES, RawOutputError
 
-_DEVICE = r"[A-Za-z0-9_.-]+"
-_PATH = rf"(?:/workspace/observations/|\./)?({_DEVICE}/[A-Za-z0-9_.-]+\.txt)"
-_CAT = re.compile(rf"cat( -n)? {_PATH}(?: *\| *sed -n '([0-9]{{1,8}}),([0-9]{{1,8}})p')?")
-_SED = re.compile(rf"sed -n '([0-9]{{1,8}}),([0-9]{{1,8}})p' {_PATH}")
-_GREP = re.compile(
-    rf"""grep -(?:n|nF|Fn) (?:'[^'\n]*'|"[A-Za-z0-9_ .:/-]+"|[A-Za-z0-9_./:]+) {_PATH}"""
-)
-_LOOP = re.compile(rf"for d in ({_DEVICE}(?: {_DEVICE})*); do (.+); done")
-_LABEL = re.compile(r'echo "([A-Za-z0-9_ .:=()/-]+)"')
 
-
-def _displays(command):
-    """Only literal reads and labelled batches. Unsupported syntax earns no receipt."""
-    loop = _LOOP.fullmatch(command)
-    if loop:
-        devices = loop[1].split()
-        if len(devices) > 64 or len(devices) * len(loop[2]) > 65536:
-            return
-        command = "; ".join(
-            loop[2].replace("$d/", d + "/").replace("$d ", d + " ") for d in devices
-        )
-    for part in command.split("; "):
-        if part == "echo":
-            yield b"\n"
-        elif label := _LABEL.fullmatch(part):
-            yield (label[1] + "\n").encode()
-        elif sed := _SED.fullmatch(part):
-            yield (None, sed[3], sed[1], sed[2])
-        elif cat := _CAT.fullmatch(part):
-            yield cat.groups()
-        else:
-            yield None
-
-
-def _match(workspace, command, output):
-    offset = 0
-    matches = []
-    command = command.strip().removeprefix("cd /workspace/observations; ")
-    grep = _GREP.fullmatch(command)
-    displays = [(None, grep[1], None, None)] if grep else _displays(command)
-    for part in displays:
-        if isinstance(part, bytes):
-            if not output.startswith(part, offset):
-                return []
-            offset += len(part)
-            continue
-        if not part or len(matches) >= 64:
-            return []
-        numbered, path, first, last = part
+def _match(workspace, paths, output):
+    # Split on LF only. Every original byte, including CR and trailing space,
+    # must appear in the model input. Generate display labels from archive positions.
+    displayed = list(BytesIO(output))
+    index = {line: [] for line in displayed}
+    # Multiple files can share one output. A labelled boundary may touch an
+    # unterminated final line. Require its entire EOF text, never a free prefix.
+    endings = {}
+    for shown in index:
+        if shown.endswith(b"\n") and not shown.endswith(b"\r\n"):
+            endings.setdefault(shown[:-1], []).append(shown)
+        if marker := re.search(rb"=== [^=\n]+ ===\n$", shown):
+            endings.setdefault(shown[: marker.start()], []).append(shown)
+    remaining = 8 * MAX_CAPTURE_BYTES
+    for path in paths:
         row = workspace.files.get(path)
         if not row:
             return []
         raw = row.outputs[0]
-        if raw.captured_bytes > MAX_CAPTURE_BYTES:
-            return []
+        remaining -= raw.captured_bytes
         file = workspace.root / path
         if (
-            file.is_symlink()
-            or file.parent.is_symlink()
+            remaining < 0
+            or raw.captured_bytes > MAX_CAPTURE_BYTES
             or not raw.capture_complete
             or raw.truncated
+            or file.is_symlink()
+            or file.parent.is_symlink()
         ):
             return []
         data = file.read_bytes()
-        if not data or sha256(data).hexdigest() != raw.digest:
+        if sha256(data).hexdigest() != raw.digest:
             return []
-        low, high = (int(first), int(last)) if first else (1, raw.total_lines)
-        if not 1 <= low <= high:
-            return []
-        left = right = 0
-        # Split on LF only. Preserve CR, spaces, and a missing final newline.
-        for number in range(1, min(high, raw.total_lines) + 1):
-            end = data.find(b"\n", right)
-            end = end + 1 if end >= 0 else len(data)
-            if grep:
-                # Never interpret the search expression. Verify only reported lines,
-                # not search completeness, against their original numbered positions.
-                line = f"{number}:".encode() + data[right:end]
-                if output.startswith(line, offset):
-                    if len(matches) >= 64:
-                        return []
-                    matches.append((path, number, number, right, end, data[right:end]))
-                    offset += len(line)
-                    if offset == len(output):
-                        break
-            elif number < low:
-                left = end
-            else:
-                prefix = f"{number:6}\t".encode() if numbered else b""
-                line = prefix + data[right:end]
-                if not output.startswith(line, offset):
-                    return []
-                offset += len(line)
-            right = end
-        if not grep and left < right:
-            matches.append((path, low, min(high, raw.total_lines), left, right, data[left:right]))
-    return matches if offset == len(output) else []
+        left = 0
+        for number, line in enumerate(BytesIO(data), 1):
+            right = left + len(line)
+            for prefix in (
+                b"",
+                f"{number:6}\t".encode(),
+                f"{number}:".encode(),
+                f"{number}-".encode(),
+            ):
+                rendered = prefix + line
+                for key in (rendered, *endings.get(rendered, ())):
+                    hits = index.get(key)
+                    if hits is not None and len(hits) < 65:
+                        hits.append((path, number, left, right))
+            left = right
+
+    # A shared header is attributable only when adjacent lines disambiguate
+    # the contiguous block. Never break ties using device order or a requested ID.
+    matches = []
+    cursor = 0
+    while cursor < len(displayed):
+        starts = index[displayed[cursor]]
+        cursor += 1
+        if not starts or len(starts) > 64:
+            continue
+        runs = {(path, n): (n, left, right) for path, n, left, right in starts}
+        while cursor < len(displayed):
+            next_rows = index[displayed[cursor]]
+            if len(next_rows) > 64:
+                break
+            continued = {}
+            for path, n, _left, right in next_rows:
+                prior = runs.get((path, n - 1))
+                if prior:
+                    continued[path, n] = (prior[0], prior[1], right)
+            if not continued:
+                break
+            runs = continued
+            cursor += 1
+        if len(runs) == 1:
+            (path, last), (first, left, right) = next(iter(runs.items()))
+            if len(matches) >= 64:
+                return []
+            matches.append((path, first, last, left, right))
+    return matches
 
 
-def bash_windows(workspace, tx, command, result, facts):
+def bash_windows(workspace, tx, result, facts):
     """Called only after exact tool-result acknowledgement in a paired SDK request."""
     if (
         result.get("status") != "COMPLETED"
@@ -119,18 +102,21 @@ def bash_windows(workspace, tx, command, result, facts):
     output = result["output"].encode()
     if sha256(output).hexdigest() != facts.get("stdout"):
         return []
+    paths = facts.get("accessed")
+    if not isinstance(paths, list) or not 1 <= len(paths) <= 64:
+        return []
     workspace.sync(tx)
     snapshot = result["snapshot_id"]
     if not snapshot or snapshot != workspace.version:
         return []
     try:
-        matches = _match(workspace, command, output)
+        matches = _match(workspace, paths, output)
         if not matches:
             return []
         windows = []
         captures = {}
         with tx.savepoint():
-            for path, first, last, left, right, text in matches:
+            for path, first, last, left, right in matches:
                 if path not in captures:
                     oid = workspace.resolve(tx, path, snapshot, [(first, last)])
                     raw = workspace.files[path].outputs[0]
@@ -139,8 +125,7 @@ def bash_windows(workspace, tx, command, result, facts):
                     )
                     captures[path] = oid, archive
                 oid, archive = captures[path]
-                if archive[left:right] != text:
-                    raise ValueError("Unverified original")
+                text = archive[left:right]
                 windows.append(
                     dict(
                         observation_id=oid,

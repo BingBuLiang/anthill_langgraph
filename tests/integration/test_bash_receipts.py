@@ -23,7 +23,7 @@ def dynamic(tmp_path):
     with store.transaction() as tx:
         workspace.sync(tx)
 
-    def check(command, stdout, **changes):
+    def check(stdout, paths=(PATH,), **changes):
         result = dict(
             status="COMPLETED",
             exit_code=0,
@@ -34,7 +34,7 @@ def dynamic(tmp_path):
         )
         facts = dict(stdout=sha256(stdout.encode()).hexdigest(), stderr=sha256(b"").hexdigest())
         with store.transaction() as tx:
-            return bash_windows(workspace, tx, command, result | changes, facts)
+            return bash_windows(workspace, tx, result | changes, dict(facts, accessed=list(paths)))
 
     return workspace, record, check
 
@@ -42,29 +42,27 @@ def dynamic(tmp_path):
 def test_exact_windows_and_refresh(dynamic):
     workspace, record, check = dynamic
     old = workspace.version
-    command = f"cat {PATH}"
-    (full,) = check(command, TEXT)
+    (full,) = check(TEXT)
     assert full["observation_id"] == "O1" and full["text"] == TEXT
-    (selected,) = check(f"cat -n {PATH} | sed -n '2,2p'", "     2\t two \n")
+    (selected,) = check("     2\t two \n")
     assert selected["text"] == " two \n"
     assert (selected["start_byte"], selected["end_byte"]) == (5, 11)
-    assert check(f"sed -n '2,2p' {PATH}", " two \n") == [selected]
-    assert check(f"grep -n 'two' {PATH}", "2: two \n") == [selected]
-    assert not check(f"grep -n 'two' {PATH}", "1: two \n")
+    assert check(" two \n") == [selected]
+    assert check("2: two \n") == [selected]
+    assert not check("1: two \n")
     # Same text and digest, different acquisition. No transfer across observations.
     record("O2", command="ip addr", data=TEXT.encode())
-    assert not check(command, TEXT, snapshot_id=old)
+    assert not check(TEXT, snapshot_id=old)
     assert workspace.version != old
-    assert check(command, TEXT)[0]["observation_id"] == "O2"
+    assert check(TEXT)[0]["observation_id"] == "O2"
     record("O3", command="ip addr", data=b"new")
-    assert not check(command, "new")
-    assert not check(command, TEXT)
-    assert check(command, "new")[0]["observation_id"] == "O3"
+    assert not check("new")
+    assert not check(TEXT)
+    assert check("new")[0]["observation_id"] == "O3"
 
 
 def test_unverifiable_results_never_grant_coverage(dynamic):
     workspace, _, check = dynamic
-    command = f"cat {PATH}"
     for invalid in (
         dict(exit_code=1),
         dict(timed_out=True),
@@ -73,21 +71,23 @@ def test_unverifiable_results_never_grant_coverage(dynamic):
         dict(status="FAILED"),
         dict(output=TEXT[:-1]),
     ):
-        assert not check(command, TEXT, **invalid)
-    for other in (
-        "cat /workspace/work/ip_addr.txt",
-        "cat ../work/ip_addr.txt",
-        f"python analysis.py # {PATH}",
-        f"cat {PATH} | awk '1'",
-        "cat CE/missing.txt",
+        assert not check(TEXT, **invalid)
+    for paths in ([], ["../work/private"], ["CE/missing.txt"], ["/etc/passwd"]):
+        assert not check(TEXT, paths)
+    assert not check("derived result")
+    # Unchanged, complete lines in mixed output remain eligible. No edited
+    # line may be reconstructed from the file to fill a gap in model input.
+    for changed, missing in (
+        (TEXT.replace("\r", ""), "one"),
+        (TEXT[:-1], "last"),
+        (TEXT + "!", "last"),
+        ("one\r\n two\nlast", " two "),
     ):
-        assert not check(other, TEXT)
-    for changed in (TEXT.replace("\r", ""), TEXT[:-1], TEXT + "!", "one\r\n two\nlast"):
-        assert not check(command, changed)
+        assert not any(missing in w["text"] for w in check(changed))
     dest = workspace.root / PATH
     dest.unlink()
     dest.symlink_to(workspace.base / "private")
-    assert not check(command, TEXT)
+    assert not check(TEXT)
 
 
 @pytest.mark.asyncio
@@ -110,7 +110,7 @@ async def test_receipts_bind_delivered_bytes_to_one_acquisition(tmp_path):
             output=stdout,
         )
         facts = dict(stdout=sha256(stdout.encode()).hexdigest(), stderr=sha256(b"").hexdigest())
-        (window,) = bash_windows(workspace, tx, f"sed -n '2,2p' {PATH}", result, facts)
+        (window,) = bash_windows(workspace, tx, result, dict(facts, accessed=[PATH]))
     ref = window["material_ref"]
     args = dict(observation_id="O1", line_ranges=[[2, 2], [1, 2]])
     await call("record_evidence", **args)
@@ -132,3 +132,21 @@ async def test_receipts_bind_delivered_bytes_to_one_acquisition(tmp_path):
         assert not check("E2")
         assert tx.span(CASE, "E3").observation_id == "O2"
         assert not check("E3")
+
+
+def test_mixed_displays_need_unambiguous_source_and_exact_positions(dynamic):
+    workspace, record, check = dynamic
+    record("O2", command="show ip", data=b"one\r\n two \nother")
+    paths = [PATH, "CE/show_ip.txt"]
+    assert not check(TEXT, paths)  # refreshed between Bash and delivery
+    assert not check("one\r\n two \n", paths)
+    assert not check("2: two \n", paths)
+    assert not check("     1\tone\r\n     2\t two \n", paths)
+    (window,) = check("labels\n1:one\r\n2- two \n3-last", paths)
+    assert window["text"] == TEXT and window["observation_id"] == "O1"
+    assert check("     1\tone\r\n     2\t two \n     3\tlast=== next ===\n", paths) == [window]
+    record("O3", command="test", data=TEXT.encode())
+    with_duplicate = paths + ["CE/test.txt"]
+    assert not check(TEXT, with_duplicate)  # O3 changed the snapshot
+    assert not check(TEXT, with_duplicate)  # still ambiguous on the new snapshot
+    assert check(TEXT, ["CE/test.txt"])[0]["observation_id"] == "O3"

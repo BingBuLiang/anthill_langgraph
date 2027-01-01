@@ -438,8 +438,14 @@ def handoff_pins(tx, case_id, actor, target, refs, authorize):
                     pins.append(pin)
                     continue
                 problem = "STALE_OR_DISCLOSURE_DENIED"
+        reason = {
+            "AMBIGUOUS_REFERENCE": "More than one entity or version matches this ID.",
+            "NOT_IN_VISIBLE_OR_DELIVERED_TOPOLOGY": "No confirmed topology version for this ID.",
+            "STALE_OR_DISCLOSURE_DENIED": "The version changed or sharing is not authorized.",
+        }[problem]
         excluded.append({
             "field_path": f"references[{i}]", "invalid_refs": [ref], "code": problem,
+            "reason": reason,
             "next_step": "Select a unique current node or edge ID from the visible topology "
                          "or query_topology, or omit this reference.",
         })

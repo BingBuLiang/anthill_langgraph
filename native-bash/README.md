@@ -200,11 +200,22 @@ done
 
 DSH 在下一次请求中确认工具 ID、顺序、成功状态及完整结果后，Host 才核对 Bash 的 stdout 摘要、工作区版本、授权文件及原始归档。只有可逐字节还原的行会进入当前 Agent 的原文送达记录。静态文件按需关联原始 Observation，不保存 Bash 输出为设备回显，不自动创建 Evidence，也不向模型重复投影正文。引用时仍检查当前权限、Observation ID、流、摘要和完整字节范围。
 
-支持明确路径的 cat、cat -n、简单行区间 sed、单文件带行号 grep，以及 Q1 使用的带标签的简单循环。仅核对已显示的原文，grep 不证明检索完整性。识别范围只影响能否免补读，不限制 Bash 执行。单次最多确认 64 个片段。派生计算、复杂管道、截断、混有 stderr 或无法确定来源的输出不提供回执。缺少原文时，拓扑工具返回字段、缺失的证据 ID 和补读方法。
+原文核对不接收命令字符串。每次执行期间，Worker 在容器内用 Linux inotify 收集 observations 设备目录下的候选文件。它只能说明文件在该时段有读取事件，不能证明哪个进程读了哪一行，也不能证明模型理解了内容。Host 只确认实际 SDK 回显中逐字节匹配的原文，支持原行、带行号的行和检索上下文。连续行可消除共同表头的歧义。同一片段仍有多个候选时不给回执。缺少访问事件、队列溢出、超过 64 个文件或 8 MiB 候选材料、超过 64 个片段、截断、非零退出或混入 stderr 时保守补读。扫描范围仍记为未知。派生值和私有文件不能登记原始证据。
+
+更新 Worker 时按上文重建镜像。离线已有本分支旧版镜像时，可以直接复用其固定的运行依赖，保留旧镜像并复制两个文件。
+
+```bash
+docker tag anthill-bash-worker:latest anthill-bash-worker:before-receipts
+docker build --network=none -t anthill-bash-worker:latest -f - native-bash <<'DOCKER'
+FROM anthill-bash-worker:before-receipts
+COPY worker.mjs access.py /opt/worker/
+DOCKER
+.venv/bin/python native-bash/isolation.py
+```
 
 动态采集时使用 Bash 的 snapshot_id 登记路径证据。若已刷新，先重新读取；旧证据仍绑定原始采集。即使两次采集的正文相同，送达记录也不跨 Observation 复用。工作区版本覆盖全部材料，其他文件刷新也可能触发保守补读。动态验证使用模拟采集，尚未连接 GNS3。
 
-沿用上节本地 Q1 服务、PYTHONPATH 和 DSH_BIN，运行以下离线回放。original 复用全部 30 轮归档响应，no-read 将第 20 轮的两次补读替换为拓扑查询，truncated 为首个 VRRP 输出设置截断标记。均复用归档 Bash 输出，不执行历史命令或发送真实模型请求。
+沿用上节本地 Q1 服务、PYTHONPATH 和 DSH_BIN，运行以下离线回放。original 复用全部 30 轮归档响应，no-read 将第 20 轮的两次补读替换为拓扑查询，truncated 为首个 VRRP 输出设置截断标记。旧 Trace 缺少访问事件，以下两组脚本仅在隔离 Docker 内重跑已核查且序列摘要匹配的历史 Bash。只有快照、输出、摘要、退出与截断状态相符时才使用重放采集的访问事件，原始回显始终取自归档。模型使用内存模拟传输。
 
 ```bash
 for mode in original no-read truncated; do
@@ -213,3 +224,23 @@ for mode in original no-read truncated; do
 done
 .venv/bin/python -m pytest -q tests/integration/test_bash_receipts.py
 ```
+
+## Q1 拓扑写入与交接回放
+
+在 DSH 模式下，Host 在写入事务内固定成功变更的节点和边版本。下一轮确认写入回执后，仅在该实例原有交接权限内允许直接选择相应 ID。部分成功只包含写入成功的条目，不为未变更条目授予新权限。同一批工具尚未收到写入回执，不能提前引用。交接仍检查当前版本和披露权限，不替代完整拓扑查询，不放宽 INFORM 或其他工具的引用要求。
+
+HANDOFF 返回 accepted_references 和 excluded_references。排除项列明字段、引用、错误码与原因。接受列表来自实际写入的消息，是否送达另看 GDA 请求与 delivery 事件。强制交接仍允许空列表。
+
+沿用上节本地 Q1 服务、环境变量和更新后的 Docker 镜像。回放不发起真实模型调用。每次生成独立的 .workspace/offline-handoff-* 目录，含 index.html、sdk、replay-check.json 和 Host 归档。
+
+```bash
+for mode in original lean mixed early; do
+  .venv/bin/python native-bash/runtime/replay_handoff.py \
+    .workspace/20270101-194550-Q1 .workspace/q1-public-1798801892/q1.json --mode "$mode" || break
+done
+```
+
+- original 复用全部 30 轮归档响应，不改变原动作。
+- lean 去掉尚未登记时读取 E1 的失败调用和 7 次重复补读，保留 E11–E13 的必要补读。相应移除两轮空响应，调用上限设为 28 以保留同一强制交接位置。
+- mixed 在第 29 轮追加两个无效 ID，检查排除原因与 GDA 实收列表。
+- early 复用前 16 轮，脚本在第 17 轮直接交接两个设备及两条边，随后模拟 GDA 独立补读。此时未触发预算保留。脚本只验证能力，不预测模型选择。

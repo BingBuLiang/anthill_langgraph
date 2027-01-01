@@ -25,6 +25,12 @@ async def main():
             assert (r["exit_code"] == 0) == success, r
             return r["output"]
 
+        result = await worker.run("cd A; cat output")
+        assert result["output"] == "marker\n" and result["accessed"] == ["A/output"]
+        private = await worker.run("echo marker >/workspace/work/copy; cat /workspace/work/copy")
+        assert private["output"] == result["output"] and private["accessed"] == []
+        derived = await worker.run("printf 'marker\\n'")
+        assert derived["output"] == result["output"] and derived["accessed"] == []
         assert await check("cat A/output") == "marker\n"
         assert await check("grep -r marker A B | wc -l") == "2\n"
         assert await check("python3 -c 'print(1+1)' >/tmp/x; cat /tmp/x") == "2\n"

@@ -5,7 +5,7 @@ RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.l
 WORKDIR /opt/worker
 COPY package*.json ./
 RUN npm ci --ignore-scripts --no-audit --no-fund
-COPY --chmod=644 worker.mjs render.ts LICENSE.dsh ./
+COPY --chmod=644 worker.mjs access.py render.ts LICENSE.dsh ./
 ENV HOME=/tmp LANG=C.UTF-8
 USER 10001:10001
 WORKDIR /workspace/observations
