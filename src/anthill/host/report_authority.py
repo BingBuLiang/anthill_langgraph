@@ -20,14 +20,43 @@ from anthill.host.history import (
 )
 from anthill.host.policy import ReportReferencesDenied, message_pin_resolver, require_current_basis
 from anthill.reasoning.graph import load_task_graph
-from anthill.reasoning.provenance import trace
+from anthill.reasoning.provenance import active_refutations, trace
 from anthill.reasoning.records import BoundRef
+from anthill.topology.versions import topology_ref, topology_version
 
 
 def _basis_relations(state, pin):
     ref, version = pin.rsplit("@", 1)
     root = BoundRef(ref=ref, version=int(version))
     return trace(state, root, historical=True, include_refutations=False).relations
+
+
+def _self_refutations(state, target, actor, events, delivered, lookup, structure_version):
+    """Only the submitting instance must reconcile its own objections before full support."""
+    def material(ref):
+        if topology_ref(ref):
+            return structure_version(ref)
+        try:
+            return lookup(ref)[1].span_id if ref.startswith("E") else None
+        except DomainError:
+            return None
+
+    conflicts = []
+    ids = {ref: name for name, ref in state.relation_ids().items()}
+    for edge in active_refutations(state, target, material, events):
+        if edge.producer.instance_handle != actor:
+            continue
+        # The creator can receive its own relation ID in this rejection.
+        row = {"relation": "REFUTES", "relation_ref": ids[edge.ref], "target": target}
+        source = edge.source.ref
+        if not source.startswith("E"):
+            source += f"@{edge.source.version}"
+        if source in delivered:
+            row["source"] = source
+        else:
+            row["withheld"] = True
+        conflicts.append(row)
+    return conflicts
 
 
 def validate_report(tx, case_id, actor, request_id, args, *, resolve, topology_basis=dict):
@@ -47,19 +76,18 @@ def validate_report(tx, case_id, actor, request_id, args, *, resolve, topology_b
         if ref != f"{canonical_ref(ref)}@{version}" or ref not in delivered_material:
             raise ContractViolation("REPORT_EVIDENCE_DENIED")
 
-    from anthill.topology.versions import topology_ref, topology_version
+    def structure_version(ref):
+        return topology_version(basis[ref]) if ref in basis else None
 
     def freeze_basis(refs):
         closure = {}
         if not refs:
             return closure
         resolve_claim = message_pin_resolver(tx, case_id, actor, resolve, kind="claim")
-        issues = []
         first = {}
-        basis = topology_basis() if any(e.source.ref.startswith("topology:") for e in state.relations) else {}
         bind, _ = response_sources(
             tx, case_id, actor, state, bind_version,
-            topology_version=lambda ref: topology_version(basis[ref]) if ref in basis else None,
+            topology_version=structure_version, validation=lookup,
         )
         for i, ref in enumerate(refs):
             try:
@@ -92,13 +120,11 @@ def validate_report(tx, case_id, actor, request_id, args, *, resolve, topology_b
                 "evidence": sources,
                 "relations": [edge.ref for edge in edges],
             }
-        if issues:
-            raise ReportReferencesDenied(issues)
-        if args["verdict"] in {"SUPPORTED", "REFUTED"}:
+        if not issues and args["verdict"] in {"SUPPORTED", "REFUTED"}:
             received = received_content(tx, case_id, actor)
             refs = dict.fromkeys(ref for row in closure.values() for ref in row["evidence"])
             if not any(received(ref) for ref in refs):
-                raise ReferenceIssue(
+                issues.append(ReferenceIssue(
                     "REPORT", "INDEPENDENT_EVIDENCE_REQUIRED", "references", "",
                     guidance=(
                         "Request remains open. SUPPORTED or REFUTED requires you to receive "
@@ -106,7 +132,7 @@ def validate_report(tx, case_id, actor, request_id, args, *, resolve, topology_b
                         "read_observation before retrying. Do not re-register. Choose from "
                         + ", ".join(refs)
                     ),
-                )
+                ))
         return closure
 
     original = tx.message(case_id, request_id)
@@ -122,16 +148,41 @@ def validate_report(tx, case_id, actor, request_id, args, *, resolve, topology_b
         raise ContractViolation("REPORT_REQUIRES_FORMAL_REQUEST")
     if target not in dict(delivered_messages(tx, case_id, actor)).get(request_id, ()):
         raise ContractViolation("REPORT_REQUEST_NOT_DELIVERED")
-    state = load_task_graph(tx, case_id, actor)
+    events = tx.cognition_events(case_id, role["task_id"])
+    state = load_task_graph(tx, case_id, actor, events=events)
     if not state.pinned_hypothesis(target) or resolve(tx, case_id, actor, target) != target:
         raise ContractViolation("REPORT_TARGET_MISMATCH")
     refs = args.get("references", ())
+    issues = []
+    lookup = validation_sources(tx, case_id)
+    supporting = args["coverage"] == "FULL_MECHANISM" and args["verdict"] == "SUPPORTED"
+    has_structure = (refs or supporting) and any(
+        topology_ref(e.source.ref) for e in state.relations
+    )
+    basis = topology_basis() if has_structure else {}
     if not refs and args["verdict"] != "UNDETERMINED":
-        raise ReferenceIssue(
+        issues.append(ReferenceIssue(
             "REPORT", "EVIDENCE_DENIED", "references", "",
             guidance="Include a grounded Claim supporting this verdict.",
-        )
+        ))
     closure = freeze_basis(refs)
+    if supporting:
+        conflicts = _self_refutations(
+            state, target, actor, events, delivered_material, lookup, structure_version,
+        )
+        if conflicts:
+            issues.insert(0, ReferenceIssue(
+                "REPORT", "SELF_REFUTATION_CONFLICT", "verdict", target,
+                guidance="Request remains open. FULL_MECHANISM + SUPPORTED conflicts with your "
+                         "active REFUTES. Check cognition/graph.json. Use retract_relation "
+                         "only for incorrect links. Preserve valid counterevidence and reassess "
+                         "coverage and verdict.",
+                details={"conflicts": conflicts},
+            ))
+    if issues:
+        if len(issues) == 1 and issues[0].field == "references":
+            raise issues[0]
+        raise ReportReferencesDenied(issues)
     return {"hypothesis": target, "references": list(closure), "claim_basis": closure,
             **{k: args[k] for k in ("coverage", "verdict", "reason")}}
 

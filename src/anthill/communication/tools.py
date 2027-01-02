@@ -48,6 +48,7 @@ _REPORT_ERRORS = {
     "VERDICT_REQUIRED": ("verdict", _HVA_FIELDS),
     "REASON_REQUIRED": ("reason", _HVA_FIELDS),
     "REPORT_EVIDENCE_DENIED": ("references", _HVA_FIELDS),
+    "REPORT_SELF_REFUTATION_CONFLICT": ("verdict", "Review your REFUTES before full support."),
     "REPORT_TARGET_MISMATCH": (
         "request_id", "Reply to the open REQUEST for the exact hypothesis version delivered with it."
     ),

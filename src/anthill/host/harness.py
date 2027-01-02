@@ -453,6 +453,13 @@ class HarnessTools:
                         and expected.get("stall_feedback", {}).get("guidance") == self.wink_notice):
                     delivered = True
                 acknowledged.append([self.turn, i])
+                if (name == "report" and expected.get("reason_code")
+                        == "REPORT_SELF_REFUTATION_CONFLICT"):
+                    # Only the exact acknowledged rejection delivers the creator's relation IDs.
+                    ids = load_task_graph(tx, self.case, self.actor).relation_ids()
+                    refs.extend(ids[row["relation_ref"]] for issue in expected["detail"]
+                                for row in issue.get("conflicts", ()))
+                    continue
                 if name in ("update_claim", "update_hypothesis"):
                     for version in pin or ():
                         if version not in refs:

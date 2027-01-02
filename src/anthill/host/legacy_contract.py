@@ -474,7 +474,9 @@ def contract_rejection(tx, case_id, actor, name, args, error):
         aliases = {ref: short for short, ref in state.communication_ids().items()} if state else {}
         feedback["detail"] = public_refs([
             {"stage": "REFERENCE_VALIDATION", "field_path": issue.field,
-             "message": issue.guidance, "reference": issue.ref}
+             "message": issue.guidance, "reference": issue.ref,
+             **({"conflicts": issue.details["conflicts"]}
+                if issue.code == "REPORT_SELF_REFUTATION_CONFLICT" else {})}
             for issue in error.issues
         ], aliases)
     elif isinstance(error, ReferenceIssue):
