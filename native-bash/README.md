@@ -171,6 +171,10 @@ export DSH_BIN="${DSH_BIN:-$PWD/.workspace/bin/dsh}"
 
 原生重复提醒仍由 dsh-repeat-tool-reminder 产生。repeat.mjs 只在该插件比较 Bash 参数时去掉 purpose，保留命令和超时参数。Host 继续独立检查快照和结果。旧 Q81 回放为每条历史命令补充不同的模拟目的，以检查更换措辞不会重置计数。
 
+DSH 和 dsh-mock 沿用 `ANTHILL_POS_WINK`。默认 `off` 保留原提醒，`shadow` 只记录判定，`assist` 允许投递。Host 在当前任务的每个完整工具批次结束时评估一次，按最近 3 至 8 个有效样本计算 PoS，并检查连续重复、重复登记和验证阶段的非相邻回访。Bash 比较快照、访问记录及输出摘要，空输出还区分命令。调查模式只用于提醒，不能证明命令等价或故障存在。
+
+具体提示只引用本批次可见回执。通常通过 `deferContext` 投递，已有常规停滞纠偏时只细化 `stall_feedback.guidance`，保留纠偏次数。Scoping 强制交接和收尾优先。诊断日志的 `pos_wink` 事件记录评分、触发和投递通道，后续 `response.pos_wink_delivered` 表示已核对模型请求中的提醒。离线验证可运行 `TEST_NATIVE_BASH=1 .venv/bin/python -m pytest tests/unit/test_harness_wink_scoring.py tests/integration/test_harness_wink.py`，使用本机 DSH CLI、隔离镜像和脚本化模拟模型。
+
 ## Q1 初始 Scoping 离线回放
 
 初始 Scoping 按模型轮次记录 `scoping_progress`。同轮多个新回显只算一次材料进展。新增证据或正式拓扑变化才重置累计轮数，重复登记不重置。累计 3、5、8 轮及此后每 8 轮有新材料但无正式更新时，通过 DSH 的 `deferContext` 提醒下一轮。停滞纠偏和强制交接优先。进入仅允许 handoff 的阶段后，整批非法调用均拒绝执行，每批消耗一次交接机会，最多三次，仍受 Case 总预算限制。

@@ -22,11 +22,35 @@ HERE = Path(__file__).resolve().parent
 
 def tool_batch(data, menu, *, forced_handoff=False, decode=json.loads):
     """Bind ordered SDK callbacks to the complete provider response before any writes."""
+    return _parse_batch(data, menu, forced_handoff, decode)[0]
+
+
+def _closing_suffix(raw):
+    """Only called after the JSON parser has accepted the prefix up to EOF."""
+    stack = []
+    quoted = escaped = False
+    for char in raw:
+        if escaped:
+            escaped = False
+        elif quoted and char == "\\":
+            escaped = True
+        elif char == '"':
+            quoted = not quoted
+        elif not quoted:
+            if char in "{[":
+                stack.append("}" if char == "{" else "]")
+            elif char in "}]" and (not stack or stack.pop() != char):
+                return ""
+    return "" if quoted else "".join(reversed(stack))
+
+
+def _parse_batch(data, menu, forced_handoff, decode, *, recover=False):
     blocks = {}
     fragments = {}
+    last_delta = {}
     stop = None
     finished = False
-    for line in data.splitlines():
+    for number, line in enumerate(data.splitlines()):
         if not line.startswith("data:"):
             continue
         event = decode(line[5:])
@@ -39,12 +63,15 @@ def tool_batch(data, menu, *, forced_handoff=False, decode=json.loads):
             fragments[index] = []
         elif kind == "content_block_delta" and event["delta"]["type"] == "input_json_delta":
             fragments[event["index"]].append(event["delta"]["partial_json"])
+            last_delta[event["index"]] = number
         elif kind == "message_delta":
             stop = event["delta"]["stop_reason"]
         elif kind == "message_stop":
             finished = True
     if not finished or bool(blocks) != (stop == "tool_use"):
         raise ContractViolation("INCOMPLETE_MODEL_RESPONSE")
+    errors = {}
+    repairs = {}
     calls = []
     ids = set()
     for index, block in blocks.items():
@@ -54,11 +81,52 @@ def tool_batch(data, menu, *, forced_handoff=False, decode=json.loads):
         if not isinstance(uid, str) or not uid or uid in ids:
             raise ContractViolation("INVALID_TOOL_ID")
         ids.add(uid)
-        args = decode("".join(fragments[index])) if fragments[index] else block["input"]
+        raw = "".join(fragments[index])
+        try:
+            args = decode(raw) if fragments[index] else block["input"]
+        except json.JSONDecodeError as exc:
+            suffix = _closing_suffix(raw) if exc.pos == len(raw) else ""
+            args = None
+            if suffix:
+                try:
+                    args = decode(raw + suffix)
+                except json.JSONDecodeError:
+                    pass
+            if not isinstance(args, dict):
+                if not recover:
+                    raise
+                errors[index] = f"{name} ({uid}): {exc}"
+                args = {}
+            else:
+                repairs[index] = (last_delta[index], suffix)
         if not isinstance(args, dict):
-            raise ContractViolation("INVALID_TOOL_ARGUMENTS")
+            if not recover:
+                raise ContractViolation("INVALID_TOOL_ARGUMENTS")
+            errors[index] = f"{name} ({uid}): expected a JSON object"
+            args = {}
         calls.append((name, args, uid))
-    return calls
+    return calls, errors, repairs
+
+
+def _argument_stream(data, errors, repairs):
+    # DSH rejects malformed JSON before callbacks. Preserve IDs and usage, replacing
+    # only invalid inputs with inert objects for the feedback-only callbacks.
+    sent = set()
+    for number, line in enumerate(data.splitlines(keepends=True)):
+        if line.startswith("data:"):
+            event = json.loads(line[5:])
+            index = event.get("index")
+            if index in repairs and repairs[index][0] == number:
+                event["delta"]["partial_json"] += repairs[index][1]
+                line = "data: " + json.dumps(event) + "\n"
+            elif index in errors:
+                if event["type"] == "content_block_start":
+                    event["content_block"]["input"] = {}
+                elif event["type"] == "content_block_delta":
+                    event["delta"]["partial_json"] = "" if index in sent else "{}"
+                    sent.add(index)
+                line = "data: " + json.dumps(event) + "\n"
+        yield line
 
 
 class HarnessBackend:
@@ -104,7 +172,7 @@ class HarnessBackend:
         loop = asyncio.get_running_loop()
         key = "/" + secrets.token_hex(32)
         self.idle_request = None
-        pending = None
+        pending: tuple[list, bytes, int, dict | None] | None = None
         failure = None
         running = set()
         closing = False
@@ -125,18 +193,22 @@ class HarnessBackend:
             if path == key:
                 if not pending:
                     raise ContractViolation("UNEXPECTED_TOOL_CALLBACK")
-                calls, prior, ordinal = pending
+                calls, prior, ordinal, rejection = pending
                 name, args, uid = calls[ordinal]
                 expected = dict(name=name, args=args, call_id=uid)
                 if json.dumps(body, sort_keys=True) != json.dumps(expected, sort_keys=True):
                     raise ContractViolation("UNEXPECTED_TOOL_CALLBACK")
-                # The serial HTTP server admits one tool at a time. A cancelled
-                # cross-thread Future does not prove the asyncio task has exited.
-                callback = asyncio.current_task()
-                if failure:
-                    raise failure
-                output = await tools.invoke(calls, ordinal, prior)
-                pending = (calls, prior, ordinal + 1) if ordinal + 1 < len(calls) else None
+                output = rejection
+                if output is None:
+                    # The serial HTTP server admits one tool at a time. A cancelled
+                    # cross-thread Future does not prove the asyncio task has exited.
+                    callback = asyncio.current_task()
+                    if failure:
+                        raise failure
+                    output = await tools.invoke(calls, ordinal, prior)
+                pending = None
+                if ordinal + 1 < len(calls):
+                    pending = (calls, prior, ordinal + 1, rejection)
                 if self.runtime_id == "dsh":
                     self.log(actor, "tool", dict(**body, result=output))
                 return "application/json", json.dumps(output, ensure_ascii=False)
@@ -172,13 +244,34 @@ class HarnessBackend:
                 )
                 data = "".join(completion(self.sequence, action, tokens))
                 self.log(actor, "response", data)
-            calls = tool_batch(
+            calls, errors, repairs = _parse_batch(
                 data,
                 {} if compact or tools.yielded else tools.menu,
                 forced_handoff=bool(tools.handoff and not compact and not tools.yielded),
+                decode=json.loads,
+                recover=True,
             )
             if calls:
-                pending = (calls, wire, 0)
+                rejection = None
+                if repairs or errors:
+                    data = "".join(_argument_stream(data, errors, repairs))
+                if repairs:
+                    suffixes = {i: suffix for i, (_, suffix) in repairs.items()}
+                    self.log(
+                        actor, "tool_argument_repair", dict(index=self.sequence, suffixes=suffixes)
+                    )
+                if errors:
+                    rejection = dict(
+                        **tools.reject_arguments([uid for _, _, uid in calls]),
+                        status="REJECTED",
+                        reason_code="INVALID_TOOL_ARGUMENTS",
+                        errors=list(errors.values()),
+                        guidance=(
+                            "No calls executed. Please regenerate the entire batch "
+                            "with complete JSON objects as tool arguments."
+                        ),
+                    )
+                pending = (calls, wire, 0, rejection)
             elif not compact and tools.initial and not tools.yielded:
                 self.idle_request = wire
             return "text/event-stream", data
@@ -272,7 +365,7 @@ class HarnessBackend:
                 if callback and not callback.cancelled() and (error := callback.exception()):
                     logging.error("Tool failed after callback timeout", exc_info=error)
                 if self.archive:
-                    calls, _, ordinal = timed_out
+                    calls, _, ordinal, _ = timed_out
                     name, _, uid = calls[ordinal]
                     try:
                         self.log(actor, "tool_callback_timeout", dict(

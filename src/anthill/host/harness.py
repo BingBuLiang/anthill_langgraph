@@ -169,6 +169,7 @@ class HarnessTools:
         self.stalled = {}
         self.wink = None
         self.wink_notice = None
+        self.rejected_batches = []
         self.written = {}
         self.pending_questions = 0
         self._turn_calls = None
@@ -216,6 +217,7 @@ class HarnessTools:
             self.exploration_rounds = 0
             self.new_spans = 0
             self.previous = []
+            self.rejected_batches.clear()
             for seq, e in tx.pending(self.case, self.actor):
                 if "message_id" not in e:
                     self.events.append(
@@ -398,6 +400,18 @@ class HarnessTools:
                 presentation=dict(resident=[], ws_protected_before=[])
             )
             messages = json.loads(wire)["messages"]
+            # Rejected batches have SDK feedback but no committed Host turn.
+            # Check their IDs before checking the last real delivery below.
+            for ids in reversed(self.rejected_batches):
+                results = []
+                while messages and messages[-1]["role"] == "user":
+                    blocks = messages.pop()["content"]
+                    results[:0] = [b["tool_use_id"] for b in blocks if b["type"] == "tool_result"]
+                if results != ids or not messages or messages[-1]["role"] != "assistant":
+                    raise ContractViolation("TOOL_RESULT_NOT_DELIVERED")
+                calls = [b["id"] for b in messages.pop()["content"] if b["type"] == "tool_use"]
+                if calls != ids or not messages:
+                    raise ContractViolation("TOOL_RESULT_NOT_DELIVERED")
             acknowledged = []
             refs = []
             bodies = []
@@ -536,6 +550,7 @@ class HarnessTools:
         if bodies and (files := self.hooks.get("topology_files")):
             with self.store.transaction(write=False) as tx:
                 files.refresh_index(tx)
+        self.rejected_batches.clear()
         self.written[self.actor] = written
         return selected, refs
 
@@ -766,6 +781,7 @@ class HarnessTools:
             if last:
                 with self.store.transaction() as tx:
                     correction = self.scoping_feedback(tx, turn)
+                self.stalled.pop(self.actor, None)
         else:
             correction = self.progress_feedback(name, args, event, last)
             if correction:
@@ -909,7 +925,17 @@ class HarnessTools:
         self.progressed |= bool(fresh or recovery_progress(event))
         if not last:
             return {}
-        self.stalled[self.actor] = 0 if self.progressed else self.stalled.get(self.actor, 0) + 1
+        return self._round_feedback(self.progressed)
+
+    def reject_arguments(self, call_ids):
+        self.reminder = None
+        if self.wink:
+            self.wink.reset()
+        self.rejected_batches.append(call_ids)
+        return self._round_feedback(False)
+
+    def _round_feedback(self, progressed):
+        self.stalled[self.actor] = 0 if progressed else self.stalled.get(self.actor, 0) + 1
         if self.stalled[self.actor] >= NO_PROGRESS_LIMIT:
             raise ContractViolation("EXECUTION_LOOP_STALLED")
         rounds = self.stalled[self.actor]
