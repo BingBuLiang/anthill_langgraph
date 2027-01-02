@@ -7,7 +7,7 @@ from uuid import uuid4
 
 from anthill.context.feedback import STALL_ROUNDS
 from anthill.context.messages import message_view, project_message, system_view
-from anthill.contracts.errors import ContractViolation
+from anthill.contracts.errors import ContractViolation, ToolCallbackTimeout
 from anthill.evidence.anchors import capture_for
 from anthill.evidence.sources import evidence_coordinates, evidence_source
 from anthill.host.budget import BudgetResource
@@ -857,7 +857,7 @@ async def run_harness_case(store, case_id, roles, hooks, model, limits, finish):
     with store.exclusive_execution(case_id), model:
         reason = "PROVIDER_ERROR"
         try:
-            async with asyncio.timeout(max(0, limits["deadline"] - time())):
+            async with asyncio.timeout(max(0, limits["deadline"] - time())) as case_timeout:
                 if "capture_topology" in hooks:
                     with store.transaction() as tx:
                         hooks["capture_topology"](tx)
@@ -899,8 +899,13 @@ async def run_harness_case(store, case_id, roles, hooks, model, limits, finish):
             reason = str(exc)
         except BudgetExceeded:
             reason = "BUDGET_EXHAUSTED"
-        except TimeoutError:
-            reason = "CASE_DEADLINE_REACHED"
+        except TimeoutError as exc:
+            if case_timeout.expired():
+                reason = "CASE_DEADLINE_REACHED"
+            elif isinstance(exc, ToolCallbackTimeout):
+                reason = "TOOL_CALLBACK_TIMEOUT"
+            else:
+                reason = "HARNESS_TIMEOUT"
         except asyncio.CancelledError:
             reason = "CANCELLED"
             raise

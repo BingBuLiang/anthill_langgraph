@@ -4,12 +4,13 @@ import asyncio
 import json
 import secrets
 import threading
+from concurrent.futures import wait
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from anthill.contracts.errors import ContractViolation
+from anthill.contracts.errors import ContractViolation, PermissionDenied, ToolCallbackTimeout
 from anthill.infrastructure.agent_backends.messages_mock import completion
 
 HERE = Path(__file__).resolve().parent
@@ -178,10 +179,22 @@ class HarnessBackend:
                 )
                 running.add(future)
                 try:
-                    mime, data = future.result(135)
+                    # A completed callback can itself raise TimeoutError.
+                    done, _ = wait((future,), timeout=135)
+                    if not done:
+                        if self.path == key:
+                            raise ToolCallbackTimeout()
+                        raise TimeoutError()
+                    mime, data = future.result()
                 except Exception as exc:
-                    failure = exc
-                    self.send_error(403)
+                    failure = failure or exc
+                    upstream = getattr(getattr(failure, "response", None), "status_code", None)
+                    if isinstance(failure, TimeoutError):
+                        self.send_error(504)
+                    elif isinstance(failure, PermissionDenied):
+                        self.send_error(403)
+                    else:
+                        self.send_error(upstream if upstream in (401, 403) else 500)
                     return
                 finally:
                     running.discard(future)
@@ -231,6 +244,11 @@ class HarnessBackend:
                 if pending or result.finish_reason == "error":
                     raise ContractViolation("SDK_SESSION_FAILED")
                 return result
+            except Exception as exc:
+                # SDK retries may end in a secondary error instead of a RunResult.
+                if isinstance(failure, TimeoutError) and exc is not failure:
+                    raise failure from exc
+                raise
             finally:
                 for future in tuple(running):
                     future.cancel()
