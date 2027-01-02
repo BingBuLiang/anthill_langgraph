@@ -13,12 +13,21 @@ from anthill.host.exceptions import ModelCallFailed
 from anthill.infrastructure.agent_backends.harness import HarnessBackend, tool_batch
 
 
+DEEPSEEK_BASE_URL = "https://api.deepseek.com"
+
+
 class LiveHarness(HarnessBackend):
     runtime_id = "dsh"
 
-    def __init__(self, binary, api_key, directory, *, roles=None):
+    def __init__(self, binary, api_key, directory, *, base_url=DEEPSEEK_BASE_URL, roles=None):
         super().__init__(binary, None, directory / "dsh.jsonl")
         self.api_key = api_key
+        base_url = base_url.rstrip("/")
+        if base_url == DEEPSEEK_BASE_URL:
+            base_url += "/anthropic"
+        if not base_url.endswith("/v1"):
+            base_url += "/v1"
+        self.messages_url = base_url + "/messages"
         self.workspace_dir = directory / "workspace"
         self.session_dir = directory / "sessions"
         self.sdk = directory / "sdk"
@@ -79,7 +88,7 @@ class LiveHarness(HarnessBackend):
         start = time.monotonic()
         async with httpx.AsyncClient(timeout=110) as client:
             response = await client.post(
-                "https://api.deepseek.com/anthropic/v1/messages",
+                self.messages_url,
                 headers={
                     "x-api-key": self.api_key,
                     "anthropic-version": "2023-06-01",

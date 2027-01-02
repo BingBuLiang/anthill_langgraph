@@ -35,11 +35,34 @@ REPORT = dict(
 
 
 @pytest.fixture
-def intake(tmp_path, monkeypatch):
+def binary(tmp_path):
     binary = tmp_path / "bin" / "dsh"
     binary.parent.mkdir()
     binary.touch()
     (tmp_path / "package.json").write_text('{"name":"@deepseek-ai/dsh","version":"0.4.0-rc.2"}')
+    return binary
+
+
+@pytest.mark.parametrize(("base_url", "endpoint"), [
+    ("https://api.deepseek.com/", "https://api.deepseek.com/anthropic/v1/messages"),
+    ("http://localhost:8000", "http://localhost:8000/v1/messages"),
+    ("https://proxy.test/anthropic/", "https://proxy.test/anthropic/v1/messages"),
+    ("https://proxy.test/api/v1/", "https://proxy.test/api/v1/messages"),
+])
+async def test_messages_endpoint(binary, tmp_path, monkeypatch, base_url, endpoint):
+    async def post(client, url, *, headers, content):
+        assert url == endpoint
+        assert headers["x-api-key"] == "test-key"
+        data = "".join(completion(1, "done", 10))
+        return httpx.Response(200, text=data, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    model = LiveHarness(binary, "test-key", tmp_path, base_url=base_url)
+    await model.forward("test", {"max_tokens": 100}, False, None)
+
+
+@pytest.fixture
+def intake(tmp_path, monkeypatch, binary):
     calls, replies = [], []
 
     async def post(client, url, *, headers, content):

@@ -358,8 +358,8 @@ if mode == "local" and health_ok(server):
 config = load_pipeline_config(Path(os.environ.get("ANTHILL_DOTENV") or DOTENV))
 if not diagnosis_enabled(config):
     sys.exit("ANTHILL_DIAGNOSE 已关闭，未启动诊断")
-if not config.get("OPENAI_API_KEY") or (config.get("OPENAI_BASE_URL") or "").rstrip("/") != "https://api.deepseek.com":
-    sys.exit("请配置 OPENAI_API_KEY 和 OPENAI_BASE_URL=https://api.deepseek.com")
+if not config.get("OPENAI_API_KEY") or not config.get("OPENAI_BASE_URL"):
+    sys.exit("请配置 OPENAI_API_KEY 和 OPENAI_BASE_URL")
 if not shutil.which(config.get("DSH_BIN") or "") or not shutil.which("node"):
     sys.exit("找不到 DSH_BIN 或 Node，请先执行 bash scripts/setup_env.sh")
 PY
