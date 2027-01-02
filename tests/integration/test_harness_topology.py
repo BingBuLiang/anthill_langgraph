@@ -94,7 +94,8 @@ class Offline(HarnessBackend):
         raise TimeoutError  # Stop at the end of the scripted responses.
 
 
-async def run(tmp_path, captures, actions, *, live=False, mode="adaptive", root=GDA):
+async def run(tmp_path, captures, actions, *, live=False, mode="adaptive", root=GDA,
+              pos_wink="off"):
     client = RecordedInventory(captures)
     for device, commands in captures.items():
         folder = tmp_path / "2" / device
@@ -120,6 +121,7 @@ async def run(tmp_path, captures, actions, *, live=False, mode="adaptive", root=
         root=root,
         workspace=config,
         topology_mode=mode,
+        pos_wink=pos_wink,
         allow_model_raw_output=True,
         host_policy=HostPolicy(
             readable_devices=frozenset(captures) - {"DENIED"},

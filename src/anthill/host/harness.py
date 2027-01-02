@@ -8,6 +8,7 @@ from uuid import uuid4
 
 from anthill.context.feedback import STALL_ROUNDS
 from anthill.context.messages import message_view, project_message, system_view
+from anthill.context.wink_guidance import harness_guidance
 from anthill.contracts.errors import ContractViolation, ToolCallbackTimeout
 from anthill.evidence.anchors import capture_for
 from anthill.evidence.sources import evidence_coordinates, evidence_source
@@ -15,6 +16,7 @@ from anthill.host.budget import BudgetResource
 from anthill.host.cognition_refs import public_refs
 from anthill.host.dispatch import complete_external, dispatch
 from anthill.host.grounding import received_content
+from anthill.host.harness_wink import HarnessWink
 from anthill.host.history import (
     GENERAL,
     SCOPING,
@@ -165,6 +167,8 @@ class HarnessTools:
         self.subset = subset
         self.seen = set()
         self.stalled = {}
+        self.wink = None
+        self.wink_notice = None
         self.written = {}
         self.pending_questions = 0
         self._turn_calls = None
@@ -204,6 +208,9 @@ class HarnessTools:
             Agent.load(self.case, tx.instances(self.case)[self.actor], self.roles)
             if not auth(tx, self.case, self.actor, "invoke", role):
                 raise ContractViolation("POLICY_DENIED")
+            self.wink_mode = tx.execution(self.case)[1].get("pos_wink", "off")
+            self.wink = HarnessWink() if self.wink_mode != "off" else None
+            self.wink_notice = None
             self.events = []
             self.yielded = False
             self.exploration_rounds = 0
@@ -397,6 +404,7 @@ class HarnessTools:
             topology = {"nodes": [], "edges": []}
             written = self.written.get(self.actor, {}).copy()
             results = []
+            delivered = False
             if not self.previous:
                 if self.prompt != messages[-1]["content"][0].get("text"):
                     raise ContractViolation("MESSAGE_NOT_DELIVERED")
@@ -409,6 +417,11 @@ class HarnessTools:
                     if message["role"] != "user":
                         break
                     results[:0] = [b for b in message["content"] if b["type"] == "tool_result"]
+                    if self.wink_notice:
+                        delivered |= any(
+                            b.get("type") == "text" and b.get("text") == self.wink_notice
+                            for b in message["content"]
+                        )
                 if len(results) != len(self.previous):
                     raise ContractViolation("TOOL_RESULT_NOT_DELIVERED")
             for i, (previous_call, name, expected, pin, denied) in enumerate(self.previous):
@@ -422,6 +435,9 @@ class HarnessTools:
                     or content["content"] != [dict(type="text", text=text)]
                 ):
                     raise ContractViolation("TOOL_RESULT_NOT_DELIVERED")
+                if (self.wink_notice
+                        and expected.get("stall_feedback", {}).get("guidance") == self.wink_notice):
+                    delivered = True
                 acknowledged.append([self.turn, i])
                 if name in ("update_claim", "update_hypothesis"):
                     for version in pin or ():
@@ -510,7 +526,10 @@ class HarnessTools:
             ):
                 raise ContractViolation("DELIVERY_NOT_CONFIRMED")
             self.events = []
-            record_reply(tx, self.case, self.actor, turn, reply)
+            record_reply(
+                tx, self.case, self.actor, turn, reply, pos_wink_delivered=delivered,
+                pos_wink_suppression="NOT_ON_WIRE" if self.wink_notice and not delivered else None,
+            )
             if not reply.get("tool_calls"):
                 tx.end_turn(self.case, turn)
         # Acknowledging Bash output can register additional static observations.
@@ -558,6 +577,9 @@ class HarnessTools:
             new_refs = {(self.actor, "ref", pin) for pin in refs} - self.seen
             self.seen.update(new_refs)
             self.progressed = bool(selected or new_refs)
+            self.wink_notice = None
+            if self.wink and self.progressed:
+                self.wink.reset()
             self.diagnosis_advanced = False
         turn = self.turn
         receipt = None
@@ -763,9 +785,53 @@ class HarnessTools:
         if name == "handoff" and event["outcome"] == "REJECTED":
             output.update(transferred=False, accepted_references=[],
                           excluded_references=event.get("detail", []))
+        if last and self.wink and not self.yielded:
+            with self.store.transaction() as tx:
+                self.wink_feedback(tx, calls, correction, output)
         output = {**output, **correction}
         self.previous.append((call_id, name, output, receipt, denied))
         return output
+
+    def wink_feedback(self, tx, calls, correction, output):
+        limits = tx.execution(self.case)[1]
+        if (self.handoff or limits.get("phase") == DiagnosisPhase.FINALIZING
+                or tx.pending(self.case, self.actor)
+                or any(caller == self.actor for caller, _ in tx.relations(self.case).values())):
+            self.wink.reset()
+            return
+        events = tx.actions(self.case, self.turn)
+        request = tx.active_request(self.case, self.actor)
+        pending = frozenset([request]) if request else frozenset()
+        if self.pending_questions:
+            task = tx.instances(self.case)[self.actor]["task_id"]
+            pending = frozenset(row["item_id"] for row in tx.ledger_entries(self.case, task)
+                                if row.get("question") and row["status"] == "PENDING")
+        mark = self.wink.evaluate(
+            calls, events, pending=pending, verifier=self.role == VERIFIER,
+        )
+        stall = correction.get("stall_feedback")
+        mark["host_triggered"] = bool(stall)
+        mark["candidate"] = bool(stall or mark.get("trigger"))
+        if mark["candidate"] and self.wink_mode == "shadow":
+            mark["suppressed"] = "SHADOW_ONLY"
+        elif mark["candidate"] and self.initial and stall:
+            mark["suppressed"] = "SCOPING_STALLED"
+        elif mark["candidate"]:
+            results = [row[2] for row in self.previous] + [output]
+            batch = [(name, args, result)
+                     for (name, args, _), result in zip(calls, results, strict=True)]
+            text = harness_guidance(batch, self.menu, mark.get("trigger"),
+                                    scoping=self.role == SCOPING, verifier=self.role == VERIFIER)
+            if not text:
+                mark["suppressed"] = "NO_SPECIFIC_GUIDANCE"
+            elif stall:
+                self.wink_notice = stall["guidance"] = text
+                mark["channel"] = "stall_feedback"
+            else:
+                self.wink_notice = self.reminder = text
+                mark["channel"] = "deferContext"
+        tx.record(self.case, kind="pos_wink", actor=self.actor, turn=self.turn,
+                  mode=self.wink_mode, **mark)
 
     def diagnosis_feedback(self, tx, event, last):
         # A new observation can resolve an execution stall without advancing a hypothesis.
