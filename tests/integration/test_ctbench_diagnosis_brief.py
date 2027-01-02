@@ -72,6 +72,17 @@ def test_unknown_or_ambiguous_template_keeps_every_line():
     assert diagnosis_brief(other)["question"] == new_problem
 
 
+def test_gda_summarizes_original_question_before_investigating_in_same_response():
+    config = WorkspaceConfig(workspace_enabled=True, bash_enabled=True)
+    system = AgentRoleRegistry.from_package(workspace=config).get(GENERAL).instructions
+    section = system.split("### 2.2 ", 1)[1].split("### 2.3 ", 1)[0]
+    assert "完整阅读原题" in section
+    assert "首次调用调查工具前" in section and "<assessment>" in section
+    assert all(item in section for item in ("故障现象", "诊断条件", "交付目标"))
+    assert "在同一次响应中" in section and "无需等待确认" in section
+    assert "后续轮次" in section and "无需重复" in section
+
+
 def test_gda_prioritizes_delegation_without_prescribing_a_case():
     config = WorkspaceConfig(workspace_enabled=True, bash_enabled=True)
     system = AgentRoleRegistry.from_package(workspace=config).get(GENERAL).instructions
