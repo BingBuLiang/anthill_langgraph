@@ -204,7 +204,6 @@ async def _diagnose(
             raise ValueError("The offline model fixture covers Q81 only")
         workspace = WorkspaceConfig(workspace_enabled=True, bash_enabled=True,
             observation_body_projection=False, observation_summary_projection=False)
-    registered = roles or AgentRoleRegistry.from_package(workspace=workspace)
 
     def configure(role):
         instructions = role.instructions
@@ -219,7 +218,10 @@ async def _diagnose(
             )
         return replace(role, instructions=instructions + _replay_guidance())
 
-    roles = AgentRoleRegistry(configure(registered.get(name)) for name in registered.ids())
+    def configured_roles():
+        registered = roles or AgentRoleRegistry.from_package(workspace=workspace)
+        return AgentRoleRegistry(configure(registered.get(name)) for name in registered.ids())
+
     context_limit = 1000000 if native else _positive_int(config, "ANTHILL_MODEL_CONTEXT_TOKENS", 0)
     if context_limit < 1:
         raise ValueError("ANTHILL_MODEL_CONTEXT_TOKENS is required for model execution.")
@@ -241,7 +243,7 @@ async def _diagnose(
                 if not api_key or (base_url or "").rstrip("/") != "https://api.deepseek.com":
                     raise ValueError("Live DSH requires DeepSeek credentials")
                 from anthill.infrastructure.agent_backends.deepseek_live import LiveHarness
-                return LiveHarness(config.get("DSH_BIN") or "", api_key, args.run_dir, roles=roles)
+                return LiveHarness(config.get("DSH_BIN") or "", api_key, args.run_dir)
             from anthill.ctbench.mock_q81 import Q81Model
             return HarnessBackend(config.get("DSH_BIN") or "", Q81Model(),
                                   args.run_dir / "dsh.jsonl" if args.archive_sdk else None)
@@ -262,7 +264,9 @@ async def _diagnose(
             excluded_fault_targets=frozenset(item.upper() for item in case.excluded_fault_devices),
         ),
         domain_store=store,
-        allow_model_raw_output=True, model_factory=backend, roles=roles, workspace=workspace,
+        allow_model_raw_output=True, model_factory=backend, workspace=workspace,
+        roles=None if native else configured_roles(),
+        roles_factory=configured_roles if native else None,
         quotas=quotas,
         case_timeout_seconds=case_timeout_seconds,
         finalization_reserve_seconds=getattr(args, "finalization_reserve_seconds", 0),

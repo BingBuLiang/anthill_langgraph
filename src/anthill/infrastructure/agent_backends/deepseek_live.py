@@ -7,7 +7,6 @@ import httpx
 from pydantic import BaseModel, ValidationError
 
 from anthill.agents.models import InvalidProposal
-from anthill.agents.registry import AgentRoleRegistry
 from anthill.contracts.base import strict_json
 from anthill.contracts.errors import ContractViolation
 from anthill.host.exceptions import ModelCallFailed
@@ -19,22 +18,25 @@ class LiveHarness(HarnessBackend):
 
     def __init__(self, binary, api_key, directory, *, roles=None):
         super().__init__(binary, None, directory / "dsh.jsonl")
-        self.roles = roles or AgentRoleRegistry.from_package()
         self.api_key = api_key
         self.workspace_dir = directory / "workspace"
         self.session_dir = directory / "sessions"
         self.sdk = directory / "sdk"
         self.sdk.mkdir(mode=0o700)
 
-    async def invoke_proposal[T: BaseModel](
-        self, role: str, instructions: str, context: dict, schema: type[T], *, max_tokens: int,
+    async def invoke_interpretation[T: BaseModel](
+        self, instructions: str, question: str, schema: type[T], *, max_tokens: int,
+        feedback: str | None = None,
     ) -> tuple[T | None, int]:
         """One pre-Case Messages request. Admission owns the reservation and settlement."""
         name = "interpret_task"
+        messages = [dict(role="user", content=question)]
+        if feedback:
+            messages.append(dict(role="user", content=feedback))
         body: dict = dict(
-            model=self.roles.get(role).model, system=instructions, stream=True,
+            model=self.model_id, system=instructions, stream=True,
             thinking={"type": "disabled"}, max_tokens=min(6000, max_tokens),
-            messages=[dict(role="user", content=json.dumps(context, ensure_ascii=False))],
+            messages=messages,
             tools=[dict(
                 name=name, description=schema.__doc__, input_schema=schema.model_json_schema(),
             )],
@@ -42,7 +44,7 @@ class LiveHarness(HarnessBackend):
         if len(json.dumps(body, ensure_ascii=False).encode()) + body["max_tokens"] > max_tokens:
             raise ModelCallFailed("DSH_REQUEST_TOO_LARGE", stage="BEFORE_DISPATCH")
         try:
-            data, tokens = await self._messages("scoping-intake", body, False, None)
+            data, tokens = await self._messages("task-interpreter", body, False, None)
         except httpx.HTTPError as exc:
             raise ModelCallFailed("PROVIDER_ERROR") from exc
         except (ValueError, KeyError, TypeError, ContractViolation) as exc:

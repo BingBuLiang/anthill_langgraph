@@ -8,7 +8,6 @@ from pydantic import Field, field_validator
 
 from anthill.agents.scoping.gaps import InterpretationGap, detect_gaps
 from anthill.agents.scoping.merge import (
-    ScopingProposal,
     TaskInterpretationProposal,
     merge_interpretation,
 )
@@ -106,7 +105,7 @@ def scenario_gaps(
 
 def checked_interpretation(
     command: StartDiagnosisCommand, draft: TaskInterpretationDraft, *,
-    proposal: TaskInterpretationProposal | ScopingProposal | None,
+    proposal: TaskInterpretationProposal | None,
     gaps: tuple[InterpretationGap, ...],
     model_available: bool, model_error: str | None,
 ) -> tuple[TaskInterpretation, list[str]]:
@@ -194,5 +193,6 @@ def freeze_task(
         denied_operations=policy.denied_operations,
         allowed_config_sections=policy.allowed_config_sections,
         output_spec=command.output_spec or interpretation.output_spec,
+        diagnostic_conditions=interpretation.diagnostic_conditions,
         scope_seeds=seed_hints,
     )

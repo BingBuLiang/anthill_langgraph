@@ -237,13 +237,13 @@ def runtime_hooks(
         from anthill.host.bash_receipts import bash_windows
         from anthill.host.knowledge_files import KnowledgeFiles
 
+        hooks["workspace"] = workspace
         hooks["knowledge_files"] = KnowledgeFiles(workspace)
         hooks["bash_windows"] = partial(bash_windows, workspace)
         if logical_enabled:
             hooks["topology_files"] = files
             hooks["capture_topology"] = workspace.capture_topology
             hooks["expand_topology"] = view.expand
-            hooks["workspace"] = workspace
     return hooks
 
 

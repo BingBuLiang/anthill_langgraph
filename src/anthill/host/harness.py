@@ -35,16 +35,26 @@ from anthill.topology.versions import entity_ref, topology_version
 
 
 def assignment(task, role, messages, initial, brief=None):
-    """Keep the original report available for scope selection and diagnosis."""
+    """Always use the stored question for GDA. Accept brief for older callers."""
     symptoms = [s.description for s in task.goal.symptoms] if hasattr(task, "goal") else []
     report = dict(symptoms=symptoms, messages=messages)
     if role in (SCOPING, GENERAL) and symptoms:
         report["source_quotes"] = [s.source_quote for s in task.goal.symptoms]
         report["scope_seeds"] = task.scope_seeds
+    conditions = getattr(task, "diagnostic_conditions", ())
+    if conditions:
+        report["diagnostic_conditions"] = list(conditions)
+    report["hint_usage"] = (
+        "Extracted symptoms, conditions and object hints may be incomplete or misclassified. "
+        "Use the original question for task requirements. User reports are not network evidence "
+        "and do not grant access."
+    )
     if role == GENERAL:
         return dict(
-            **(brief or {"question": task.question}),
+            question=task.question,
             assignment=(
+                "Read the full question for symptoms, technical constraints, delivery goals and "
+                "output requirements. Include relevant conditions in each verification request. "
                 "Explain the reported symptoms and identify their configuration-level causes. "
                 "Use the handoff, logical topology, ledger and existing evidence as needed to identify what the service depends on. "
                 "Once a mechanism is testable, create a hypothesis and request HVA verification. "
@@ -56,7 +66,6 @@ def assignment(task, role, messages, initial, brief=None):
             **report,
         )
     if role == SCOPING:
-        report["question"] = task.question
         goal = (
             "Select the smallest supported physical scope for the symptoms. "
             "Reuse existing IDs without rewriting them. "
@@ -242,7 +251,7 @@ class HarnessTools:
             self.ledger_path = None
             self.pending_questions = 0
             self.sync_ledger(tx)
-            if ("workspace" in self.hooks and {"update_ledger", "bash"} <= self.menu.keys()
+            if ("topology_files" in self.hooks and {"update_ledger", "bash"} <= self.menu.keys()
                     and self.actor == tx.execution(self.case)[0]):
                 folder = self.hooks["workspace"].agent(self.actor).topology
                 ledger = folder.parent / "ledger"
@@ -272,9 +281,21 @@ class HarnessTools:
             self.reminder = None
             self.handoff = None
             contract = tx.get(self.case).task
-            task = assignment(
-                contract, role, messages, self.initial, self.hooks.get("diagnosis_brief")
-            )
+            task = assignment(contract, role, messages, self.initial)
+            if (
+                role in (SCOPING, VERIFIER)
+                and "workspace" in self.hooks
+                and "bash" in self.menu
+            ):
+                question = self.hooks["workspace"].agent(self.actor).topology / "question.txt"
+                question.write_text(contract.question, encoding="utf-8")
+                question.chmod(0o644)
+                task["question_file"] = (
+                    "Consult /workspace/topology/question.txt if physical scope is unclear."
+                    if role == SCOPING
+                    else "Consult /workspace/topology/question.txt as needed to check the original "
+                    "conditions and direction of the requested hypothesis. Stay within the REQUEST."
+                )
             files = self.hooks.get("topology_files")
             self.overview = {}
             if self.initial and files and {"bash", "query_topology"} <= self.menu.keys():

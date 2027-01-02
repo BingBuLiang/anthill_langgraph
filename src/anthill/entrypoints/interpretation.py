@@ -277,6 +277,7 @@ class TaskInterpretation(StrictModel):
 
     question: str = Field(min_length=1)
     goal: DiagnosisGoal
+    diagnostic_conditions: tuple[str, ...] = Field(default=(), exclude_if=lambda v: not v)
     requested_constraints: UserTaskConstraints = Field(default_factory=UserTaskConstraints)
     output_spec: OutputSpec | None = None
     notes: tuple[str, ...] = ()

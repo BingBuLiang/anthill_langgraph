@@ -29,18 +29,21 @@ def test_public_brief_preserves_question_and_output(number, symptom, constraint)
     brief = diagnosis_brief(raw)
     task = SimpleNamespace(question=raw, goal=SimpleNamespace(symptoms=[]))
     prompt = assignment(task, GENERAL, [], False, brief)
-    assert prompt["question"] == raw.splitlines()[-1].split(" Constraint:")[0]
+    assert prompt["question"] == raw
+    assert not {"constraints", "root_cause_categories", "output_requirements"} & prompt.keys()
+    assert brief["question"] == raw.splitlines()[-1].split(" Constraint:")[0]
     assert symptom in prompt["question"]
-    assert prompt["constraints"] == [
+    assert brief["constraints"] == [
         constraint,
         "Do not consider deploying NAT functions on Huawei firewalls in this question.",
     ]
     labels = benchmark_output(raw).adapter_options
     for family, field in (("Route", "destination-IP"), ("Port", "fault-port")):
-        text = prompt["root_cause_categories"][family]
+        text = brief["root_cause_categories"][family]
         assert tuple(re.split(r";? ?\(\d+\) ", text)[1:]) == labels[field]
-        assert text not in prompt["question"]
-    output = prompt["output_requirements"]
+        assert text not in brief["question"]
+        assert text in prompt["question"]
+    output = brief["output_requirements"]
     assert raw.splitlines()[0] in output
     assert all(line in output for line in raw.splitlines()[4:-1])
     assert (

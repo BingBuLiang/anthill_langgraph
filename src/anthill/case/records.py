@@ -140,6 +140,7 @@ class TaskContract(StrictModel):
 
     output_spec: OutputSpec | None = None
 
+    diagnostic_conditions: tuple[str, ...] = Field(default=(), exclude_if=lambda v: not v)
     scope_seeds: tuple[str, ...] = ()
     revision: int = Field(default=0, ge=0)
 

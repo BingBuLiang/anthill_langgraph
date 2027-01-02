@@ -11,8 +11,9 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
+from anthill.agents.models import InvalidProposal
 from anthill.contracts.errors import ContractViolation, PermissionDenied, ToolCallbackTimeout
 from anthill.infrastructure.agent_backends.messages_mock import completion
 
@@ -62,6 +63,7 @@ def tool_batch(data, menu, *, forced_handoff=False, decode=json.loads):
 
 class HarnessBackend:
     runtime_id = "dsh-mock"
+    model_id = "deepseek-flash"
     token_bound = 1_000_000
 
     def __init__(self, binary, provider, archive=None):
@@ -77,10 +79,14 @@ class HarnessBackend:
         self.archive = archive
         self.sequence = 0
 
-    async def invoke_proposal[T: BaseModel](
-        self, role: str, instructions: str, context: dict, schema: type[T], *, max_tokens: int,
+    async def invoke_interpretation[T: BaseModel](
+        self, instructions: str, question: str, schema: type[T], *, max_tokens: int,
+        feedback: str | None = None,
     ) -> tuple[T | None, int]:
-        return schema.model_validate(self.provider.interpret(context["question"])), 0
+        try:
+            return schema.model_validate(self.provider.interpret(question)), 0
+        except ValidationError as exc:
+            raise InvalidProposal("Invalid interpret_task response", 0) from exc
 
     def log(self, actor, kind, data):
         if self.archive:
@@ -144,7 +150,7 @@ class HarnessBackend:
                 or role.instructions.strip() not in body["system"]
             ):
                 raise ContractViolation("SDK_MENU_OR_PROMPT_CHANGED")
-            body.update(model="deepseek-flash", thinking={"type": "disabled"})
+            body.update(model=self.model_id, thinking={"type": "disabled"})
             body.pop("output_config", None)
             wire = json.dumps(body, ensure_ascii=False).encode()
             tokens = (len(wire) + 2) // 3

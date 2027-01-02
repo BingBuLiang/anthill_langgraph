@@ -61,7 +61,7 @@ def replay(trace, question):
                 else:
                     assert "40.1.1.20" in str(task["symptoms"])
                     if role == SCOPING:
-                        assert "fault root causes" in task["question"]
+                        assert "question" not in task and task["source_quotes"]
                     else:
                         assert "fault root causes" not in str(task)
                 if role == VERIFIER:

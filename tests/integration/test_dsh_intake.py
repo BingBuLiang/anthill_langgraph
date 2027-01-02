@@ -14,7 +14,7 @@ from anthill.entrypoints.interpretation import TaskInterpretationError, draft_in
 from anthill.entrypoints.task_admission import interpret_request
 from anthill.host.budget import BudgetLedger, BudgetResource
 from anthill.host.harness import assignment
-from anthill.host.history import GENERAL, SCOPING
+from anthill.host.history import GENERAL, SCOPING, VERIFIER
 from anthill.infrastructure.agent_backends.deepseek_live import LiveHarness
 from anthill.infrastructure.agent_backends.messages_mock import completion
 
@@ -29,8 +29,7 @@ QUESTION = (
     "of fault root causes."
 )
 REPORT = dict(
-    description="访问缓慢，甚至可能失败",
-    source_quote=SLOW,
+    symptoms=[SLOW],
     object_hints=["EMPLOYEE_WIFI_CLIENT02", "GoogleWebServer01", "114.114.114.114"],
 )
 
@@ -56,16 +55,31 @@ def intake(tmp_path, monkeypatch):
         return httpx.Response(200, text=data, request=httpx.Request("POST", url))
 
     monkeypatch.setattr(httpx.AsyncClient, "post", post)
-    model = LiveHarness(binary, "dummy", tmp_path, roles=AgentRoleRegistry.from_package())
+    monkeypatch.setattr(AgentRoleRegistry, "from_package", lambda: pytest.fail("role load"))
+    model = LiveHarness(binary, "dummy", tmp_path)
     budget = BudgetLedger({BudgetResource.LLM_CALL: 2, BudgetResource.LLM_TOKEN: None})
 
-    async def run(question=QUESTION, *, output_spec=None):
-        command = StartDiagnosisCommand(case_id="case", question=question, output_spec=output_spec)
+    async def run(
+        question=QUESTION,
+        *,
+        output_spec=None,
+        devices=("R1", "R2", "R3"),
+        ledger=budget,
+        requested=(),
+        excluded=(),
+    ):
+        command = StartDiagnosisCommand(
+            case_id="case",
+            question=question,
+            output_spec=output_spec,
+            requested_read_devices=set(requested),
+            excluded_fault_targets=set(excluded),
+        )
         policy, result, _, seeds = await interpret_request(
             command,
-            session=SimpleNamespace(directory=SimpleNamespace(devices=("R1", "R2", "R3"))),
+            session=SimpleNamespace(directory=SimpleNamespace(devices=devices)),
             model=model,
-            budget=budget,
+            budget=ledger,
         )
         return freeze_task(command=command, interpretation=result, policy=policy, seed_hints=seeds)
 
@@ -74,7 +88,7 @@ def intake(tmp_path, monkeypatch):
 
 async def test_q45_full_question_and_grounded_hints(intake, tmp_path, monkeypatch):
     run, replies, calls, budget = intake
-    replies.append(dict(symptoms=[REPORT]))
+    replies.append(REPORT)
 
     def forbidden(*args, **kwargs):
         pytest.fail("DSH must not derive symptoms or leads from text patterns")
@@ -89,20 +103,17 @@ async def test_q45_full_question_and_grounded_hints(intake, tmp_path, monkeypatc
     body = calls[0]
     assert [t["name"] for t in body["tools"]] == ["interpret_task"]
     schema = body["tools"][0]["input_schema"]
-    assert set(schema["properties"]) == {
-        "symptoms",
-        "requested_constraints",
-        "constraint_source_quotes",
-        "unresolved_constraint_quotes",
-    }
+    assert set(schema["properties"]) == {"symptoms", "conditions", "object_hints"}
+    for prop in schema["properties"].values():
+        assert prop["type"] == "array"
+        assert prop["items"]["type"] == "string"
     assert schema["required"] == ["symptoms"]
     assert schema["additionalProperties"] is False
     for field in ("seed_hints", "output_spec", "confidence_notes"):
         assert field not in body["system"] and field not in json.dumps(schema)
-    assert json.loads(body["messages"][0]["content"]) == {
-        "question": QUESTION,
-        "readable_devices": ["R1", "R2", "R3"],
-    }
+    assert body["messages"] == [dict(role="user", content=QUESTION)]
+    assert "Scoping" not in body["system"]
+    assert "readable_devices" not in json.dumps(body)
     assert budget.used == {BudgetResource.LLM_CALL: 1, BudgetResource.LLM_TOKEN: 51}
     assert len(list((tmp_path / "sdk").glob("*.response.sse"))) == 1
     assert task.scope_seeds == tuple(REPORT["object_hints"])
@@ -110,23 +121,35 @@ async def test_q45_full_question_and_grounded_hints(intake, tmp_path, monkeypatc
     assert task.goal.symptoms[0].source_quote == SLOW
     for role in (SCOPING, GENERAL):
         prompt = assignment(task, role, [], True)
-        assert prompt["question"] == QUESTION
-        assert prompt["symptoms"] == [REPORT["description"]]
+        if role == SCOPING:
+            assert "question" not in prompt
+        else:
+            assert prompt["question"] == QUESTION
+        assert prompt["symptoms"] == [SLOW]
 
 
-async def test_known_wording_still_uses_scoping_and_preserves_authority(intake):
+async def test_q45_prompt_separates_conditions_from_delivery_goals(intake):
+    run, replies, calls, _ = intake
+    premise = "based on the current configuration framework"
+    nat = "Do not consider deploying NAT functions on Huawei firewalls in this question."
+    replies.append(dict(REPORT, conditions=[premise, nat]))
+    task = await run(nat + "\n" + QUESTION)
+
+    instructions = " ".join(calls[0]["system"].split())
+    assert "delivery goals" in instructions
+    assert "verbatim" in instructions
+    assert task.readable_devices == {"R1", "R2", "R3"}
+    assert not task.excluded_fault_targets
+    assert task.diagnostic_conditions == (premise, nat)
+    assert "provide a minimal set of fault root causes" in task.question
+
+
+async def test_known_wording_still_uses_interpreter_and_preserves_authority(intake):
     run, replies, calls, _ = intake
     first = "R1 is unreachable"
     second = "切换后吞吐量下降"
     text = f"{first}. {second}。Do not read R2. Do not look for faults on R3."
-    replies.append(
-        dict(
-            symptoms=[
-                dict(description=first, source_quote=first, object_hints=["R1"]),
-                dict(description=second, source_quote=second),
-            ]
-        )
-    )
+    replies.append(dict(symptoms=[first, second], object_hints=["R1"]))
     task = await run(text)
     assert len(calls) == 1
     assert [s.description for s in task.goal.symptoms] == [first, second]
@@ -139,20 +162,17 @@ async def test_invalid_sources_corrected_once_and_metered(intake):
     run, replies, calls, budget = intake
     replies.extend(
         [
-            dict(
-                symptoms=[dict(REPORT, source_quote="invented", object_hints=["ghost"])],
-                constraint_source_quotes=["other"],
-            ),
-            dict(symptoms=[REPORT]),
+            dict(symptoms=["invented"], object_hints=["ghost"], conditions=["other"]),
+            REPORT,
         ]
     )
     task = await run()
     assert task.scope_seeds == tuple(REPORT["object_hints"])
-    feedback = json.loads(calls[1]["messages"][0]["content"])["feedback"]
+    feedback = calls[1]["messages"][-1]["content"]
     for field in (
-        "symptoms[0].source_quote",
-        "symptoms[0].object_hints[0]",
-        "constraint_source_quotes[0]",
+        "symptoms[0]",
+        "object_hints[0]",
+        "conditions[0]",
     ):
         assert field in feedback
     assert budget.used == {BudgetResource.LLM_CALL: 2, BudgetResource.LLM_TOKEN: 102}
@@ -166,8 +186,8 @@ async def test_invalid_sources_corrected_once_and_metered(intake):
         (["prose", "prose"], "INVALID_MODEL_OUTPUT"),
         (["missing usage"], "USAGE_UNCERTAIN"),
         ([("bash", {"command": "pwd"})] * 2, "INVALID_MODEL_OUTPUT"),
-        ([dict(symptoms=["R1 is unreachable."])] * 2, "INVALID_MODEL_OUTPUT"),
-        ([dict(symptoms=[dict(REPORT, source_quote="invented")])] * 2, "source_quote"),
+        ([dict(symptoms=[dict(description="R1 is unreachable.")])] * 2, "INVALID_MODEL_OUTPUT"),
+        ([dict(symptoms=["invented"])] * 2, "symptoms"),
     ],
 )
 async def test_no_fallback_on_failure(intake, responses, message):
@@ -188,15 +208,11 @@ async def test_correction_cannot_exceed_case_budget(intake):
     assert budget.used[BudgetResource.LLM_CALL] == 1
 
 
-async def test_scoping_can_narrow_reads_but_hints_grant_no_access(intake):
+async def test_restriction_can_narrow_reads_but_hints_grant_no_access(intake):
     run, replies, _, _ = intake
     restriction = "Keep R2 out of the observation set"
     replies.append(
-        dict(
-            symptoms=[dict(REPORT, object_hints=[*REPORT["object_hints"], "R2"])],
-            requested_constraints=dict(denied_read_devices=["R2"]),
-            constraint_source_quotes=[restriction],
-        )
+        dict(REPORT, object_hints=[*REPORT["object_hints"], "R2"], conditions=[restriction])
     )
     task = await run(QUESTION + "\nThe path includes R2. " + restriction)
     assert task.readable_devices == {"R1", "R3"}
@@ -207,43 +223,35 @@ async def test_scoping_can_narrow_reads_but_hints_grant_no_access(intake):
 
 async def test_unsupported_constraint_never_frozen(intake):
     run, replies, _, _ = intake
-    replies.extend(
-        [
-            dict(
-                symptoms=[REPORT],
-                requested_constraints=dict(denied_read_devices=["R1"]),
-            )
-        ]
-        * 2
-    )
-    with pytest.raises(TaskInterpretationError, match="constraint_source_quotes"):
+    replies.extend([dict(REPORT, restrictions=[dict(kind="deny_read", objects=["R1"])])] * 2)
+    with pytest.raises(TaskInterpretationError, match="restrictions"):
         await run()
 
 
 async def test_context_hints_are_deduplicated_in_first_seen_order(intake):
     run, replies, _, _ = intake
     a, b = "A cannot reach B.", "C is slow."
-    replies.append(
-        dict(
-            symptoms=[
-                dict(description=a, source_quote=a, object_hints=["A", "B", "SW1", "A"]),
-                dict(description=b, source_quote=b, object_hints=["C", "SW1", "SW2"]),
-            ]
-        )
-    )
+    replies.append(dict(symptoms=[a, b], object_hints=["A", "B", "SW1", "A", "C", "SW1", "SW2"]))
     task = await run(f"{a} {b} A and C share SW1. C also connects to SW2.")
-    assert task.goal.symptoms[0].object_hints == ("A", "B", "SW1")
-    assert task.goal.symptoms[1].object_hints == ("C", "SW1", "SW2")
+    assert task.goal.symptoms[0].object_hints == ("A", "B")
+    assert task.goal.symptoms[1].object_hints == ("C",)
     assert task.scope_seeds == ("A", "B", "SW1", "C", "SW2")
 
 
 async def test_removed_fields_rejected_together_before_retry(intake):
     run, replies, calls, budget = intake
-    removed = dict(output_spec=None, confidence_notes=["unsupported"], seed_hints=["R1"])
-    replies.extend([dict(symptoms=[REPORT], **removed), dict(symptoms=[REPORT])])
+    removed = dict(
+        output_spec=None,
+        confidence_notes=["unsupported"],
+        seed_hints=["R1"],
+        restrictions=[],
+        unresolved_restrictions=[],
+        diagnostic_conditions=[],
+    )
+    replies.extend([dict(REPORT, **removed), REPORT])
     task = await run()
     assert len(calls) == 2
-    feedback = json.loads(calls[1]["messages"][0]["content"])["feedback"]
+    feedback = calls[1]["messages"][-1]["content"]
     for name in removed:
         assert name in feedback
     assert task.scope_seeds == tuple(REPORT["object_hints"])
@@ -262,3 +270,162 @@ def test_legacy_proposal_keeps_output_notes_and_seeds():
     assert result.output_spec == spec
     assert "scoping agent: uncertain" in result.notes
     assert proposal.seed_hints == ("R1",)
+
+
+async def test_directory_only_affects_host_binding(intake):
+    run, replies, calls, budget = intake
+    question = "  Router-A is slow. R2 is upstream.\n"
+    item = dict(symptoms=["Router-A is slow"], object_hints=["ROUTER-A", "R2"])
+    replies.extend([item] * 2)
+    first = await run(question, devices=("Router-A", "R2"))
+    second = await run(question, devices=("Router-A", "R3"), ledger=BudgetLedger(budget.limits))
+    assert calls[0] == calls[1]
+    assert calls[0]["messages"][0]["content"] == question
+    assert first.goal.symptoms[0].object_hints == ("Router-A", "R2")
+    assert first.scope_seeds == ("ROUTER-A", "R2")
+    assert "R2" in second.scope_seeds and "R2" not in second.readable_devices
+
+
+async def test_conditions_and_restrictions_are_independent(intake):
+    run, replies, _, _ = intake
+    condition = "Do not consider deploying NAT on R1"
+    clauses = ["Only read R1 and r2", "Do not read r2", "Do not look for faults on R1"]
+    replies.append(dict(REPORT, conditions=[condition, *clauses]))
+    task = await run(". ".join([QUESTION, condition, *clauses]))
+    assert task.readable_devices == {"R1"}
+    assert task.excluded_fault_targets == {"R1"}
+    assert task.diagnostic_conditions == (condition,)
+    for role in (SCOPING, VERIFIER):
+        assert assignment(task, role, [], True)["diagnostic_conditions"] == [condition]
+    brief = dict(constraints=[condition])
+    prompt = assignment(task, GENERAL, [], True, brief)
+    assert prompt["question"] == task.question
+    assert prompt["diagnostic_conditions"] == [condition]
+    assert "constraints" not in prompt
+    assert brief == dict(constraints=[condition])
+
+
+@pytest.mark.parametrize("name", ["R9", "R1"])
+async def test_unbound_or_ambiguous_restriction_blocks(intake, name):
+    run, replies, calls, _ = intake
+    clause = f"Keep {name} out of the observation set"
+    replies.append(dict(REPORT, conditions=[clause]))
+    with pytest.raises(TaskInterpretationError, match="CONSTRAINT_UNRESOLVED"):
+        await run(QUESTION + clause, devices=("R1", "r1", "R2"))
+    assert len(calls) == 1
+
+
+async def test_object_boundaries_and_condition_quotes(intake):
+    run, replies, calls, _ = intake
+    replies.extend([dict(REPORT, object_hints=["R1", "114.114"], conditions=["R2 is down"])] * 2)
+    with pytest.raises(TaskInterpretationError):
+        await run(QUESTION + " R10 and R2.")
+    feedback = calls[1]["messages"][-1]["content"]
+    assert "conditions[0]" in feedback
+    assert all(f"object_hints[{i}]" in feedback for i in range(2))
+
+
+async def test_focus_does_not_narrow_reads(intake):
+    run, replies, _, _ = intake
+    focus = "Only investigate routing faults on R1"
+    replies.append(dict(REPORT, conditions=[focus]))
+    task = await run(QUESTION + focus)
+    assert task.readable_devices == {"R1", "R2", "R3"}
+    assert not task.excluded_fault_targets
+
+
+async def test_correction_keeps_valid_restrictions_and_cli_policy(intake):
+    run, replies, calls, _ = intake
+    clause = "Keep R2 out of observations"
+    first = dict(symptoms=["invented"], conditions=[clause])
+    replies.extend([first, REPORT])
+    task = await run(QUESTION + clause, requested=["R1", "R2"], excluded=["R1"])
+    assert task.readable_devices == {"R1"}
+    assert task.denied_read_devices == {"R2"}
+    assert task.excluded_fault_targets == {"R1"}
+    assert calls[1]["messages"][:1] == calls[0]["messages"]
+    assert "R3" not in json.dumps(calls[1])
+
+
+@pytest.mark.parametrize("clause", ["Only read R1 and R9", "不要读取设备R9", "Leave R2 untouched"])
+async def test_omitted_unresolved_restriction_blocks(intake, clause):
+    run, replies, calls, _ = intake
+    replies.append(REPORT)
+    with pytest.raises(TaskInterpretationError, match="CONSTRAINT_UNRESOLVED"):
+        await run(QUESTION + "\n" + clause)
+    assert len(calls) == 1
+
+
+async def test_explicit_unresolved_restriction_never_retried(intake):
+    run, replies, calls, _ = intake
+    clause = "No BGP configuration dumps from R2"
+    replies.append(dict(REPORT, conditions=[clause]))
+    with pytest.raises(TaskInterpretationError, match="CONSTRAINT_UNRESOLVED"):
+        await run(QUESTION + clause)
+    assert len(calls) == 1
+
+
+async def test_direct_commands_keep_device_lists_separate(intake):
+    run, replies, _, _ = intake
+    replies.append(REPORT)
+    task = await run(
+        QUESTION + " Only read R1, R2, and R3, do not read R2, "
+        "and do not look for faults on device R3."
+    )
+    assert task.readable_devices == {"R1", "R3"}
+    assert task.excluded_fault_targets == {"R3"}
+
+
+async def test_no_access_symptom_is_not_a_device_ban(intake):
+    run, replies, _, _ = intake
+    text = "Users have no access to R2."
+    replies.append(dict(symptoms=[text], object_hints=["R2"]))
+    task = await run(text)
+    assert task.goal.symptoms[0].source_quote == text
+    assert task.readable_devices == {"R1", "R2", "R3"}
+
+
+@pytest.mark.parametrize(
+    "clause",
+    [
+        "Do not inspect BGP configuration on R2.",
+        "Do not read Huawei firewalls.",
+        "禁止查看R2的BGP配置。",
+    ],
+)
+async def test_host_blocks_unrepresentable_limits_even_when_omitted(intake, clause):
+    run, replies, calls, _ = intake
+    replies.append(REPORT)
+    with pytest.raises(TaskInterpretationError, match="CONSTRAINT_UNRESOLVED"):
+        await run(QUESTION + "\n" + clause)
+    assert len(calls) == 1
+
+
+async def test_host_separates_attribution_from_technology_and_access(intake):
+    run, replies, _, _ = intake
+    condition = "Do not deploy NAT on R1."
+    ban = "Do not attribute faults to R2."
+    replies.append(dict(REPORT, conditions=[condition, ban]))
+    task = await run(f"{QUESTION} {condition} {ban}")
+    assert task.readable_devices == {"R1", "R2", "R3"}
+    assert task.excluded_fault_targets == {"R2"}
+    assert task.diagnostic_conditions == (condition,)
+
+
+async def test_q45_incomplete_hints_do_not_replace_question_or_authority(intake):
+    run, replies, calls, _ = intake
+    nat = "Do not consider deploying NAT functions on Huawei firewalls in this question."
+    goal = "provide a minimal set of fault root causes"
+    question = f"  {nat}\n{QUESTION}\nDo not read R2.\n"
+    replies.append(dict(REPORT, conditions=[goal]))
+    task = await run(question)
+    assert len(calls) == 1
+    assert task.readable_devices == {"R1", "R3"}
+    assert task.denied_read_devices == {"R2"}
+    for initial in (True, False):
+        prompt = assignment(task, GENERAL, [], initial, brief={"question": SLOW})
+        assert prompt["question"] == question
+        assert prompt["diagnostic_conditions"] == [goal]
+        assert "incomplete" in prompt["hint_usage"]
+        assert "evidence" in prompt["hint_usage"]
+    assert "question" not in assignment(task, VERIFIER, [], True)

@@ -10,6 +10,7 @@ from test_ca_a_structural_discovery import RecordedInventory, query, read
 from test_runtime_evaluation import CASE, GDA, HVA
 from test_structural_assertions_k4 import SCOPING, record_nodes
 
+from anthill.agents.registry import AgentRoleRegistry
 from anthill.agents.workspace import WorkspaceConfig
 from anthill.ctbench.session import CTBenchEnvironment, CTBenchSession
 from anthill.entrypoints.application import VerificationCaseApplication
@@ -32,11 +33,9 @@ class Offline(HarnessBackend):
         self.workspace_dir = directory
         self.actions = actions
 
-    async def invoke_proposal(self, role, instructions, context, schema, *, max_tokens):
-        report = context["question"]
-        return schema(symptoms=[dict(
-            description=report, source_quote=report, object_hints=["Vlanif20", "EXAMPLE"],
-        )]), 0
+    async def invoke_interpretation(self, instructions, report, schema, *, max_tokens, feedback=None):
+        self.interpreted = True
+        return schema(symptoms=[report], object_hints=["Vlanif20", "EXAMPLE"]), 0
 
     def __enter__(self):
         return self
@@ -53,6 +52,14 @@ class Offline(HarnessBackend):
         assert "/workspace/evidence/evidence.json" in task["evidence_index"]
         assert "evidence_index.json" in task["evidence_index"]
         assert ("cognition_files" in task) == (tools.role != SCOPING)
+        if tools.role == GDA:
+            assert task["question"] == "Vlanif20 is unreachable from EXAMPLE."
+            assert "question_file" not in task
+        if tools.role in (SCOPING, HVA):
+            assert "question" not in task
+            assert "/workspace/topology/question.txt" in task["question_file"]
+            folder = tools.hooks["workspace"].agent(tools.actor).topology
+            assert (folder / "question.txt").read_text() == "Vlanif20 is unreachable from EXAMPLE."
         if tools.role == SCOPING:
             assert "Hand off confirmed IDs immediately" in task["assignment"]
             assert "specific physical gap" in task["assignment"]
@@ -66,6 +73,7 @@ class Offline(HarnessBackend):
                 assert task["diagnostic_ledger"] == "/workspace/ledger/ledger.json"
         else:
             assert "update_logical_topology" not in tools.menu
+            assert "diagnostic_ledger" not in task
         for i, (name, args) in enumerate(actions):
             if callable(args):
                 args = args()
@@ -100,6 +108,12 @@ async def run(tmp_path, captures, actions, *, live=False, mode="adaptive", root=
         bash_enabled=True,
         workspace_scope="collected" if live else "authorized_snapshot",
     )
+    model = Offline(tmp_path / "work", actions)
+
+    def load_roles():
+        assert model.interpreted
+        return AgentRoleRegistry.from_package(workspace=config)
+
     app = VerificationCaseApplication(
         environment=env,
         domain_store=store,
@@ -111,7 +125,7 @@ async def run(tmp_path, captures, actions, *, live=False, mode="adaptive", root=
             readable_devices=frozenset(captures) - {"DENIED"},
             allowed_operations=frozenset({READ_CLI}),
         ),
-        model_factory=lambda *_: Offline(tmp_path / "work", actions),
+        model_factory=lambda *_: model, roles_factory=load_roles,
     )
     await app.start(
         StartDiagnosisCommand(case_id=CASE, question="Vlanif20 is unreachable from EXAMPLE.")
@@ -550,7 +564,14 @@ async def test_shared_file_reads_do_not_deliver_sources():
             inspect,
             ("request", dict(receiver=HVA, hypothesis="H1")),
         ],
-        HVA: [inspect, query(layer="functional")],
+        HVA: [
+            inspect,
+            bash(
+                "set -e; grep -F 'Vlanif20 is unreachable' /workspace/topology/question.txt; "
+                "if echo bad >> /workspace/topology/question.txt; then exit 12; fi; echo checked"
+            ),
+            query(layer="functional"),
+        ],
     }
     # Docker Desktop shares the home directory, but not necessarily pytest's temp root.
     with TemporaryDirectory(dir=Path.home()) as directory:
@@ -561,10 +582,11 @@ async def test_shared_file_reads_do_not_deliver_sources():
                 for e in tx.diagnosis_events(CASE)
                 if e["kind"] == "action" and e["name"] == "bash"
             ]
-            assert len(results) == 3
+            assert len(results) == 4
             assert all(r["exit_code"] == 0 and "checked" in r["output"] for r in results)
             assert "H1@1" not in results[0]["output"]
-            assert all("H1@1" in r["output"] and "E1" in r["output"] for r in results[1:])
+            assert all("H1@1" in r["output"] and "E1" in r["output"] for r in results[1:3])
+            assert "Vlanif20 is unreachable from EXAMPLE." in results[3]["output"]
             assert "E1" not in material_delivered(tx, CASE, "A2")
 
 

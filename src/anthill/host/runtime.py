@@ -37,6 +37,7 @@ async def run_diagnosis(
     trace, read_seconds, budget=None, recover=False, allow_model_raw_output=False, initial=None,
     max_concurrent_model_calls: int = 1, diagnosis_brief=None,
 ):
+    # Keep the legacy diagnosis_brief keyword, but only the stored question defines the task.
     native = getattr(model, "runtime_id", None) in ("dsh-mock", "dsh")
     if native:
         if recover or not limits.get("workspace", {}).get("bash_enabled"):
@@ -93,7 +94,6 @@ async def run_diagnosis(
             )[1].citation_basis())
         if native:
             from anthill.host.harness import run_harness_case
-            hooks["diagnosis_brief"] = diagnosis_brief
             return await run_harness_case(store, case_id, roles, hooks, model, limits, finish)
         return await run_case(
             store, case_id, root=root, roles=roles, invoke=model.invoke,

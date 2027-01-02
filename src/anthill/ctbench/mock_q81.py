@@ -16,9 +16,7 @@ class Q81Model:
         report = "Ping from Site3 area Site3-Leaf-PC-01 to Site2 area 40.1.1.20 is unreachable"
         if report not in question:
             raise ValueError("Expected the offline Q81 report")
-        return dict(symptoms=[dict(
-            description=report, source_quote=report, object_hints=["Site3-Leaf-PC-01", "40.1.1.20"],
-        )])
+        return dict(symptoms=[report], object_hints=["Site3-Leaf-PC-01", "40.1.1.20"])
 
     def __call__(self, role, request):
         content = request["messages"][-1]["content"][0]

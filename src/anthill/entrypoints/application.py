@@ -8,7 +8,6 @@ from anthill.agents.workspace import WorkspaceConfig
 from anthill.case.records import CaseRecord
 from anthill.context.topology import topology_snapshot
 from anthill.contracts.errors import ContractViolation
-from anthill.ctbench.case import diagnosis_brief
 from anthill.ctbench.output import validate_outputs
 from anthill.entrypoints import task_admission
 from anthill.entrypoints.input import StartDiagnosisCommand, freeze_task
@@ -42,7 +41,7 @@ class VerificationCaseApplication:
     def __init__(
         self, *, environment, host_policy=None, quotas=resources.DEFAULT_QUOTAS,
         wall_time_seconds=600, case_timeout_seconds=None, finalization_reserve_seconds=0, domain_store=None,
-        allow_model_raw_output=False, model_factory=None, roles=None,
+        allow_model_raw_output=False, model_factory=None, roles=None, roles_factory=None,
         root="diagnosis.scoping", inbox_capacity=None, max_concurrent_model_calls: int = 1,
         pos_wink: str = "off", topology_mode: str = "adaptive", workspace=None,
     ):
@@ -59,7 +58,8 @@ class VerificationCaseApplication:
         if self._workspace.workspace_enabled and not allow_model_raw_output:
             raise ValueError("Workspace requires permission to disclose raw observations")
         self._roles = roles
-        if model_factory is not None and roles is None:
+        self._roles_factory = roles_factory
+        if model_factory is not None and roles is None and roles_factory is None:
             self._roles = AgentRoleRegistry.from_package(workspace=self._workspace)
         self._root = root
         self._allow_raw = allow_model_raw_output
@@ -126,13 +126,10 @@ class VerificationCaseApplication:
         await run_diagnosis(
             store, case_id, network=network, check_output=validate_outputs,
             max_concurrent_model_calls=self._max_concurrent_model_calls,
-            epochs=epochs, roles=self._roles, model=model, root=self._root,
+            epochs=epochs, roles=self._roles_factory() if self._roles_factory else self._roles,
+            model=model, root=self._root,
             limits=limits, quotas=self._quotas, budget=budget,
             initial=(case, inventory, trace.events),
-            diagnosis_brief=(
-                diagnosis_brief(task.question)
-                if task.output_spec and task.output_spec.adapter_options else None
-            ),
             trace=trace, allow_model_raw_output=self._allow_raw,
             read_seconds=self._read_seconds,
         )
@@ -170,7 +167,8 @@ class VerificationCaseApplication:
         await run_diagnosis(
             store, case_id, network=network, check_output=validate_outputs,
             max_concurrent_model_calls=self._max_concurrent_model_calls,
-            epochs=epochs, roles=self._roles, model=model, root=self._root, limits=limits,
+            epochs=epochs, roles=self._roles_factory() if self._roles_factory else self._roles,
+            model=model, root=self._root, limits=limits,
             quotas=self._quotas, recover=True, trace=trace, read_seconds=self._read_seconds,
             allow_model_raw_output=self._allow_raw,
         )
