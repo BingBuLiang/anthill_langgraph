@@ -35,6 +35,8 @@ from anthill.host.tools import action_tools, enabled_actions, hidden_actions
 from anthill.reasoning.graph import load_task_graph
 from anthill.topology.versions import entity_ref, topology_version
 
+IDLE_RETRIES = 2
+
 
 def assignment(task, role, messages, initial, brief=None):
     """Always use the stored question for GDA. Accept brief for older callers."""
@@ -214,6 +216,7 @@ class HarnessTools:
             self.wink_notice = None
             self.events = []
             self.yielded = False
+            self.idle_retries = 0
             self.exploration_rounds = 0
             self.new_spans = 0
             self.previous = []
@@ -388,7 +391,7 @@ class HarnessTools:
         )
 
     def record_decision(self, turn, wire, reply):
-        """Check delivery before committing either a tool call or an idle Scoping reply."""
+        """Check delivery before committing either a tool call or an idle reply."""
         with self.store.transaction() as tx:
             if not (self.handoff and set(self.menu) == {"handoff"}) and any(
                 c["function"]["name"] not in self.menu for c in reply.get("tool_calls", [])
@@ -934,6 +937,23 @@ class HarnessTools:
             return {}
         return self._round_feedback(self.progressed)
 
+    def recover_idle(self):
+        """Continue the same assignment after record_decision confirmed delivery."""
+        if self.previous:
+            self.idle_retries = 0
+        self._round_feedback(False)
+        if self.idle_retries >= IDLE_RETRIES:
+            raise ContractViolation("EXECUTION_LOOP_STALLED")
+        self.idle_retries += 1
+        self.previous = []
+        self.wink_notice = self.reminder = None
+        self.prompt = (
+            "Your last reply was text only. The assignment is still active. "
+            "Use an available tool now to continue investigating or formally "
+            "submit your findings and gaps. A plan alone does not transfer control."
+        )
+        return self.prompt
+
     def reject_arguments(self, call_ids):
         self.reminder = None
         if self.wink:
@@ -1019,17 +1039,21 @@ async def run_harness_case(store, case_id, roles, hooks, model, limits, finish):
                         if len(active) != 1:
                             raise ContractViolation("SDK_EXPECTED_SINGLE_ACTIVE_ASSIGNMENT")
                     prompt = tools.prepare(active[0]["capability"])
-                    result = await model.run_session(tools, prompt, charge)
-                    with store.transaction(write=False) as tx:
-                        running = tx.instances(case_id)[tools.actor]["status"] == "RUNNING"
-                    if running:
-                        if not tools.initial or not model.idle_request:
+                    while True:
+                        result = await model.run_session(tools, prompt, charge)
+                        with store.transaction(write=False) as tx:
+                            if tx.instances(case_id)[tools.actor]["status"] != "RUNNING":
+                                break
+                        if not model.idle_request:
                             raise ContractViolation("SDK_IDLE_WITHOUT_TRANSFER")
                         tools.record_decision(
                             uuid4().hex,
                             model.idle_request,
                             dict(role="assistant", content=result.final_response),
                         )
+                        if tools.initial:
+                            break  # Scoping handles NO_ACTION via its own handoff policy.
+                        prompt = tools.recover_idle()
         except ContractViolation as exc:
             if str(exc) in {
                 "TOOL_RESULT_NOT_DELIVERED",

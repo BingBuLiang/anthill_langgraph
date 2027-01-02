@@ -146,3 +146,63 @@ async def test_repair_and_rejection_preserve_host_delivery(tmp_path, binary, mon
     trace = [json.loads(line) for line in (tmp_path / "dsh.jsonl").read_text().splitlines()]
     repair, = [e for e in trace if e["kind"] == "tool_argument_repair"]
     assert repair["data"]["suffixes"] == {"0": "]}"}
+
+
+@pytest.mark.parametrize("recover", [True, False])
+async def test_verifier_text_idle(tmp_path, monkeypatch, binary, recover):
+    from test_harness_topology import CASE, GDA, HVA, MASTER, VRRP, Offline, run
+
+    from anthill.infrastructure.agent_backends.harness import HarnessBackend
+
+    session = Offline.run_session
+    actions = {GDA: [
+        ("record_evidence", dict(path="EXAMPLE/display_vrrp_verbose.txt", line_ranges=[[1, 3]])),
+        ("update_hypothesis", dict(hypotheses=[dict(mechanism="VRRP fault")])),
+        ("request", dict(receiver=HVA, hypothesis="H1@1")),
+    ]}
+    requests = []
+
+    def provider(role, body):
+        assert role == HVA
+        requests.append(body["messages"])
+        if len(requests) == 1:
+            return ("read_evidence", dict(evidence_id="E1"))
+        if len(requests) == 2 or not recover:
+            assert len(requests) <= 4
+            return "I will check the VRRP state."
+        if len(requests) == 3:
+            claim = dict(statement="State is Master.", sources=["E1"])
+            return ("update_claim", dict(claims=[claim]))
+        if len(requests) == 5:
+            return "Yield"  # Mock DSH closes the session after the accepted report.
+        actions[GDA] = []
+        return ("report", dict(request_id="Q1", references=["C1"], coverage="PARTIAL",
+                               verdict="SUPPORTED", reason="State only."))
+
+    async def verifier(self, tools, prompt, charge):
+        if tools.role != HVA:
+            return await session(self, tools, prompt, charge)
+        result = await sdk.run_session(tools, prompt, charge)
+        self.idle_request = sdk.idle_request
+        return result
+
+    monkeypatch.setattr(Offline, "run_session", verifier)
+    with HarnessBackend(binary, provider) as sdk:
+        store, _ = await run(tmp_path, {"EXAMPLE": {VRRP: MASTER}}, actions, mode="disabled")
+    assert len(requests) == (5 if recover else 4)
+    assert "I will check" in str(requests[2][-2])
+    assert "tool" in str(requests[2][-1])
+    with store.transaction(write=False) as tx:
+        events = tx.diagnosis_events(CASE)
+        stop, = [e for e in events if e["kind"] == "stopped"]
+        assert stop["reason_code"] == ("HARNESS_TIMEOUT" if recover else "EXECUTION_LOOP_STALLED")
+        assert stop["open_requests"] == ([] if recover else ["Q1"])
+        assert sum(e["kind"] == "harness_request" for e in events) == len(requests)
+        assert sum(e.get("outcome") == "NO_ACTION" for e in events) == (1 if recover else 3)
+        read, = [e for e in events if e.get("name") == "read_evidence"]
+        receipts = [item for e in events if e["kind"] == "provider_response"
+                    for item in e["payload"]["acknowledged_feedback"]]
+        assert receipts.count([read["turn"], 0]) == 1
+        reports = [e["outcome"] for e in events if e.get("name") == "report"]
+        assert reports == (["ACCEPTED"] if recover else [])
+        assert all(not row["turn"] for row in tx.instances(CASE).values())

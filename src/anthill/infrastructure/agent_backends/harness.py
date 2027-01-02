@@ -272,7 +272,7 @@ class HarnessBackend:
                         ),
                     )
                 pending = (calls, wire, 0, rejection)
-            elif not compact and tools.initial and not tools.yielded:
+            elif not compact and not tools.yielded:
                 self.idle_request = wire
             return "text/event-stream", data
 
