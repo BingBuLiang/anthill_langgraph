@@ -268,10 +268,24 @@ async def test_direct_evidence_requires_full_content(tmp_path, monkeypatch):
 
 
 async def test_partial_claim_graph_on_wire_and_replay(tmp_path, monkeypatch):
+    from unittest.mock import patch
+
+    from anthill.evidence import delivery
     from anthill.host import loop
     from anthill.host.legacy_contract import diagnostic_progress
+    from anthill.reasoning import tools
     from anthill.reasoning.tools import recover_cognition
 
+    commit = tools.commit_cognition
+    reads = []
+
+    def measured_commit(*args, **kwargs):
+        with patch.object(delivery, "read_attempts", wraps=delivery.read_attempts) as attempts:
+            result = commit(*args, **kwargs)
+            reads.append(attempts.call_count)
+            return result
+
+    monkeypatch.setattr(tools, "commit_cognition", measured_commit)
     store = SQLiteDomainStore(tmp_path / "partial.db")
     turns = Counter()
     wires = []
@@ -362,6 +376,8 @@ async def test_partial_claim_graph_on_wire_and_replay(tmp_path, monkeypatch):
         return [WAIT]
 
     await diagnose(store, monkeypatch, respond, submitted=wires)
+    # Two hypotheses, two batches citing E1 (including retries), then a link-only edit.
+    assert reads == [0, 0, 1, 1, 0]
     with store.transaction(write=False) as tx:
         actions = [e for e in tx.diagnosis_events(CASE) if e.get("name") == "update_claim"]
         assert [diagnostic_progress(e) for e in actions] == [True, True, False]

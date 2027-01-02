@@ -136,7 +136,7 @@ def read_attempts(tx, case, actor, *, require_protection=False):
                                     frozenset(included), protected, refs))
             if completed:
                 previous = actual
-    if len(tx.history(case, actor)) > sum(a.completed for a in attempts):
+    if tx.history_count(case, actor) > sum(a.completed for a in attempts):
         raise Indeterminate("Missing response markers")
     return tuple(attempts)
 

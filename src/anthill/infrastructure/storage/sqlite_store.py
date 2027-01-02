@@ -912,6 +912,18 @@ class DomainTransaction:
                AND reply IS NOT NULL AND finished=1 ORDER BY rowid""", (case_id, actor),
         )]
 
+    def history_count(self, case_id: str, actor: str) -> int:
+        """Preserve history's reply decoding checks without fetching each turn's actions."""
+        rows = self._db.execute(
+            """SELECT reply FROM model_turns WHERE case_id=? AND actor=?
+               AND reply IS NOT NULL AND finished=1 ORDER BY rowid""", (case_id, actor),
+        )
+        count = 0
+        for row in rows:
+            loads(row["reply"])
+            count += 1
+        return count
+
     def actor_events(self, case_id: str, actor: str, *, kinds=None):
         rows = self._db.execute(
             """SELECT sequence, payload FROM diagnosis_events WHERE case_id=?

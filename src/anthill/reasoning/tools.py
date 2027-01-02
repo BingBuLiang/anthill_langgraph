@@ -8,7 +8,7 @@ from pydantic import TypeAdapter, ValidationError
 from anthill.contracts.errors import ContractViolation, DomainError
 from anthill.contracts.references import ReferenceIssue, bind_delivered_version
 from anthill.evidence.sources import evidence_source, validation_sources
-from anthill.host.grounding import received_content, require_content
+from anthill.host.grounding import content_receipt, require_content
 from anthill.host.history import (
     assigned_hypotheses,
     delivered_messages,
@@ -414,6 +414,7 @@ def commit_cognition(tx, case_id, actor, proposal, *, material, topology_basis):
 
     topology_basis = cache(topology_basis)
     material = cache(material)
+    receipt_for = content_receipt(tx, case_id, actor)
 
     def bound(ref, field):
         pin = bind_topology(tx, case_id, actor, ref, delivered, field=field)
@@ -439,10 +440,13 @@ def commit_cognition(tx, case_id, actor, proposal, *, material, topology_basis):
         basis = topology_basis().get(ref)
         return topology_version(basis) if basis else None
 
+    def received(ref, result_ref=None):
+        return receipt_for(ref, result_ref) is not None
+
     def validate_relations(commit, fields):
         check_directions(
             state, commit, fields, evidence, structure_version,
-            partial(require_content, received_content(tx, case_id, actor),
+            partial(require_content, received,
                     lookup=validation_sources(tx, case_id)),
         )
         if not isinstance(proposal, ClaimBatch):
@@ -476,7 +480,7 @@ def commit_cognition(tx, case_id, actor, proposal, *, material, topology_basis):
 
     def receipts(ref, field):
         if ref.startswith("E"):
-            receipt = delivery_receipt(tx, case_id, actor, ref)
+            receipt = receipt_for(ref, None)
             return (receipt,) if receipt else ()
         return ()
 

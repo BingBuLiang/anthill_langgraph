@@ -41,6 +41,28 @@ def store(tmp_path: Path) -> SQLiteDomainStore:
     return store
 
 
+def test_history_count_checks_replies_without_loading_actions(store, monkeypatch):
+    from anthill.evidence.delivery import Indeterminate, read_attempts
+
+    with store.transaction() as tx:
+        actor = tx.add_instance(CASE_ID, "diagnosis.scoping", fingerprint="a")
+        other = tx.add_instance(CASE_ID, "diagnosis.scoping", fingerprint="b")
+        for owner, turn in [(other, "other"), (actor, "done"), (actor, "failed"), (actor, "live")]:
+            tx.claim_turn(CASE_ID, owner, turn)
+            if turn != "failed":
+                tx.save_reply(CASE_ID, turn, {"role": "assistant"})
+            if turn != "live":
+                tx.end_turn(CASE_ID, turn)
+        assert len(tx.history(CASE_ID, actor)) == 1
+        monkeypatch.setattr(tx, "actions", lambda *_: pytest.fail("loaded historical actions"))
+        assert tx.history_count(CASE_ID, actor) == 1
+        with pytest.raises(Indeterminate, match="Missing response markers"):
+            read_attempts(tx, CASE_ID, actor)
+        tx._db.execute("UPDATE model_turns SET reply='{' WHERE turn='done'")
+        with pytest.raises(json.JSONDecodeError):
+            read_attempts(tx, CASE_ID, actor)
+
+
 def test_case_has_exactly_one_immutable_budget(store: SQLiteDomainStore) -> None:
     with store.transaction() as tx:
         revision, original = tx.budget(CASE_ID)
