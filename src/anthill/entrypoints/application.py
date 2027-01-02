@@ -12,7 +12,6 @@ from anthill.ctbench.case import diagnosis_brief
 from anthill.ctbench.output import validate_outputs
 from anthill.entrypoints import task_admission
 from anthill.entrypoints.input import StartDiagnosisCommand, freeze_task
-from anthill.entrypoints.interpretation import draft_interpretation
 from anthill.entrypoints.presentation import (
     CaseRunResult,
     present_case,
@@ -94,7 +93,6 @@ class VerificationCaseApplication:
         raw_outputs = self._store.raw_outputs(command.case_id)
         case_id = command.case_id
         store = self._store
-        draft = draft_interpretation(command.question)
         trace = DiagnosisTrace(case_id, None)
         if self._model_factory is None:
             raise ContractViolation("ACTIVE_DIAGNOSIS_REQUIRES_PROVIDER")
@@ -112,7 +110,7 @@ class VerificationCaseApplication:
         async with timeout(max(0, deadline - time())):
             network = (await self._environment.connect()).with_raw_outputs(raw_outputs)
         policy, interpretation, _, seed_hints = await task_admission.interpret_request(
-            command, draft=draft, session=network,
+            command, session=network,
             model=model, trace=trace, host_policy=self._host_policy, budget=budget,
             deadline=deadline - self._reserve_seconds,
         )

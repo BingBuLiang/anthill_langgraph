@@ -7,7 +7,11 @@ from pathlib import Path
 from pydantic import Field, field_validator
 
 from anthill.agents.scoping.gaps import InterpretationGap, detect_gaps
-from anthill.agents.scoping.merge import TaskInterpretationProposal, merge_interpretation
+from anthill.agents.scoping.merge import (
+    ScopingProposal,
+    TaskInterpretationProposal,
+    merge_interpretation,
+)
 from anthill.case.records import OutputSpec, TaskContract
 from anthill.contracts.base import StrictModel
 from anthill.contracts.errors import ContractViolation
@@ -15,7 +19,6 @@ from anthill.entrypoints.interpretation import (
     TaskInterpretation,
     TaskInterpretationDraft,
     draft_interpretation,
-    extract_seeds,
 )
 from anthill.host.policy import EffectivePolicy
 
@@ -103,7 +106,8 @@ def scenario_gaps(
 
 def checked_interpretation(
     command: StartDiagnosisCommand, draft: TaskInterpretationDraft, *,
-    proposal: TaskInterpretationProposal | None, gaps: tuple[InterpretationGap, ...],
+    proposal: TaskInterpretationProposal | ScopingProposal | None,
+    gaps: tuple[InterpretationGap, ...],
     model_available: bool, model_error: str | None,
 ) -> tuple[TaskInterpretation, list[str]]:
     """Merge user-backed restrictions only; a missing restriction requires clarification."""
@@ -190,8 +194,5 @@ def freeze_task(
         denied_operations=policy.denied_operations,
         allowed_config_sections=policy.allowed_config_sections,
         output_spec=command.output_spec or interpretation.output_spec,
-        scope_seeds=tuple(dict.fromkeys((
-            *extract_seeds(goal=interpretation.goal, question=command.question),
-            *seed_hints,
-        ))),
+        scope_seeds=seed_hints,
     )

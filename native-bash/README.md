@@ -83,7 +83,7 @@ python scripts/run_ctbench.py "$Q81/../q81.json" --question 81 \
   --server http://127.0.0.1:18081 --runtime dsh-mock --dotenv /dev/null --archive-sdk
 ```
 
-请保留 `--runtime dsh-mock`。默认的 anthill 入口可能调用付费模型。模拟模式仅支持新建 Q81 Case，使用空的模拟 intake 提案和本地脚本化模型。三个角色通过官方 SDK 创建和恢复独立 Session。DSH 负责模型循环、工具消息、历史和自动压缩。Host 在 SDK 返回 idle 时调度，复用角色授权、消息交付、证据原文和版本核验、认知写入、停滞保护、预算与结案检查。请求和压缩用量为模拟估算。支持同轮多工具，按顺序执行。交接后模拟模型主动结束当前轮。暂不支持 Case 崩溃续跑。
+请保留 `--runtime dsh-mock`。默认的 anthill 入口可能调用付费模型。模拟模式仅支持新建 Q81 Case，使用 Q81 题面对应的结构化模拟提案和本地脚本化模型。三个角色通过官方 SDK 创建和恢复独立 Session。DSH 负责模型循环、工具消息、历史和自动压缩。Host 在 SDK 返回 idle 时调度，复用角色授权、消息交付、证据原文和版本核验、认知写入、停滞保护、预算与结案检查。请求和压缩用量为模拟估算。支持同轮多工具，按顺序执行。交接后模拟模型主动结束当前轮。暂不支持 Case 崩溃续跑。
 
 检查输出目录中的 q81.json 与 trace_replay.html。预期 Case COMPLETED，诊断 partial。固定搜索来自题面的目的地址，HVA 独立核验后保留未知，无法据此评价根因准确率或自主调查能力。可选的 --archive-sdk 在本机写入 dsh.jsonl，含请求、模拟响应和 SDK 通知，可能包含设备正文，请勿提交或外发。
 
@@ -118,7 +118,7 @@ bash scripts/run_dsh_mac.sh --serve
 QUESTION_TIMEOUT=3600 bash scripts/run_dsh_mac.sh 81
 ```
 
-入口采用 --runtime dsh。Host 通过本地回调将官方 SDK 的 Messages 请求转发到 DeepSeek，固定 deepseek-flash、关闭 thinking、max_tokens 6000，沿用原生请求的默认采样行为。同轮多工具按顺序执行。Host 使用题面与已授权设备初始化任务，intake 沿用空提案。各角色的调查决策由模型产生。成功交接后 Host 向 DSH 返回本地 Yield 结束当前轮，不额外请求模型。默认沿用原 .env 的 Case 调用次数设置，0 表示不设上限，按需使用 CTBENCH_CASE_CALL_LIMIT 设置正整数。真实请求包含模型可见的网络材料，服务端返回的缓存读取计入输入。
+入口采用 --runtime dsh。Host 通过本地回调将官方 SDK 的 Messages 请求转发到 DeepSeek，固定 deepseek-flash、关闭 thinking、max_tokens 6000，沿用原生请求的默认采样行为。同轮多工具按顺序执行。创建 Case 前，Scoping 使用角色配置的模型单独读取完整原题和可读设备清单，仅可提交 interpret_task。提案只含症状及可选的用户限制和限制原文。每个症状保留描述和原文引用，相关上下文对象填入 object_hints。Host 校验原文、核定权限并按首次出现顺序合并去重，生成 scope_seeds。输出格式沿用 CTBench 契约。准入请求及至多一次格式或引用纠正均计入 Case 调用和 Token 预算，归档在 sdk/ 下的 scoping-intake 文件中。无症状、提案无效或服务失败时停止准入，不回退到正则解析。各角色的调查决策由模型产生。成功交接后 Host 向 DSH 返回本地 Yield 结束当前轮，不额外请求模型。默认沿用原 .env 的 Case 调用次数设置，0 表示不设上限，按需使用 CTBENCH_CASE_CALL_LIMIT 设置正整数。真实请求包含模型可见的网络材料，服务端返回的缓存读取计入输入。
 
 每次运行保存在 .workspace/时间-Q81/。index.html 可按请求查看工具参数、回显与原始报文。sdk/ 中为实际发往 DeepSeek 的 JSON 请求体和收到的 SSE，不保存鉴权头。dsh.jsonl 保存事件、工具结果和用量，sessions/ 保存各实例的 DSH 会话。workspace/observations 是只读共享回显，inventory 与 skills 分别包含设备清单和技能索引。运行中 /workspace/work 在每实例独立限额卷内，正常退出时复制普通文件至 workspace/实例ID/work，跳过链接。未写入时目录为空。topology 目录在此模式下不主动投影，拓扑事实由领域工具维护。归档含网络正文，勿提交或外发。
 

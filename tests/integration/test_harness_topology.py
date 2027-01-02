@@ -32,6 +32,12 @@ class Offline(HarnessBackend):
         self.workspace_dir = directory
         self.actions = actions
 
+    async def invoke_proposal(self, role, instructions, context, schema, *, max_tokens):
+        report = context["question"]
+        return schema(symptoms=[dict(
+            description=report, source_quote=report, object_hints=["Vlanif20", "EXAMPLE"],
+        )]), 0
+
     def __enter__(self):
         return self
 

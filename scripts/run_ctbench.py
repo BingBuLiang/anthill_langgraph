@@ -241,7 +241,7 @@ async def _diagnose(
                 if not api_key or (base_url or "").rstrip("/") != "https://api.deepseek.com":
                     raise ValueError("Live DSH requires DeepSeek credentials")
                 from anthill.infrastructure.agent_backends.deepseek_live import LiveHarness
-                return LiveHarness(config.get("DSH_BIN") or "", api_key, args.run_dir)
+                return LiveHarness(config.get("DSH_BIN") or "", api_key, args.run_dir, roles=roles)
             from anthill.ctbench.mock_q81 import Q81Model
             return HarnessBackend(config.get("DSH_BIN") or "", Q81Model(),
                                   args.run_dir / "dsh.jsonl" if args.archive_sdk else None)

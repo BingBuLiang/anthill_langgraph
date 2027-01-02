@@ -340,11 +340,11 @@ class TaskInterpretationDraft(StrictModel):
         )
 
 
-def draft_interpretation(question: str) -> TaskInterpretationDraft:
+def draft_interpretation(question: str, *, scoping: bool = False) -> TaskInterpretationDraft:
     """Preserve the question and identify reported symptoms and explicit restrictions."""
     text = question.strip()
     sentences = _sentences(text)
-    symptoms = _symptoms(sentences)
+    symptoms = [] if scoping else _symptoms(sentences)
     output_spec, notes = _output_spec(text)
     notes = list(notes)
     constraints, constraint_note = _constraints(sentences)
@@ -545,20 +545,22 @@ def _constraints(
     unresolved_cue = False
     ambiguous = False
     for sentence in sentences:
-        devices = object_hints(sentence)
         if any(cue.search(sentence) for cue in _READ_DENIAL_CUES):
+            devices = object_hints(sentence)
             if devices:
                 denied_read.extend(devices)
             else:
                 unresolved_cue = True
             continue
         if any(cue.search(sentence) for cue in _EXCLUSION_CUES):
+            devices = object_hints(sentence)
             if devices:
                 excluded.extend(devices)
             else:
                 unresolved_cue = True
             continue
         if any(cue.search(sentence) for cue in _NARROWING_CUES):
+            devices = object_hints(sentence)
             if devices:
                 requested.extend(devices)
             else:

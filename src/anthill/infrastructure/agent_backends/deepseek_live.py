@@ -4,27 +4,74 @@ import json
 import time
 
 import httpx
+from pydantic import BaseModel, ValidationError
 
+from anthill.agents.models import InvalidProposal
+from anthill.agents.registry import AgentRoleRegistry
+from anthill.contracts.base import strict_json
 from anthill.contracts.errors import ContractViolation
-from anthill.infrastructure.agent_backends.harness import HarnessBackend
+from anthill.host.exceptions import ModelCallFailed
+from anthill.infrastructure.agent_backends.harness import HarnessBackend, tool_batch
 
 
 class LiveHarness(HarnessBackend):
     runtime_id = "dsh"
 
-    def __init__(self, binary, api_key, directory):
+    def __init__(self, binary, api_key, directory, *, roles=None):
         super().__init__(binary, None, directory / "dsh.jsonl")
+        self.roles = roles or AgentRoleRegistry.from_package()
         self.api_key = api_key
         self.workspace_dir = directory / "workspace"
         self.session_dir = directory / "sessions"
         self.sdk = directory / "sdk"
         self.sdk.mkdir(mode=0o700)
 
+    async def invoke_proposal[T: BaseModel](
+        self, role: str, instructions: str, context: dict, schema: type[T], *, max_tokens: int,
+    ) -> tuple[T | None, int]:
+        """One pre-Case Messages request. Admission owns the reservation and settlement."""
+        name = "interpret_task"
+        body: dict = dict(
+            model=self.roles.get(role).model, system=instructions, stream=True,
+            thinking={"type": "disabled"}, max_tokens=min(6000, max_tokens),
+            messages=[dict(role="user", content=json.dumps(context, ensure_ascii=False))],
+            tools=[dict(
+                name=name, description=schema.__doc__, input_schema=schema.model_json_schema(),
+            )],
+        )
+        if len(json.dumps(body, ensure_ascii=False).encode()) + body["max_tokens"] > max_tokens:
+            raise ModelCallFailed("DSH_REQUEST_TOO_LARGE", stage="BEFORE_DISPATCH")
+        try:
+            data, tokens = await self._messages("scoping-intake", body, False, None)
+        except httpx.HTTPError as exc:
+            raise ModelCallFailed("PROVIDER_ERROR") from exc
+        except (ValueError, KeyError, TypeError, ContractViolation) as exc:
+            raise ModelCallFailed("USAGE_UNCERTAIN") from exc
+        try:
+            calls = tool_batch(data, {name}, decode=strict_json)
+            if len(calls) == 1:
+                return schema.model_validate(calls[0][1]), tokens
+        except ValidationError as exc:
+            issues = []
+            for error in exc.errors(include_input=False, include_url=False):
+                field = ".".join(map(str, error["loc"]))
+                issues.append(f"{field}: {error['msg']}")
+            raise InvalidProposal("Correct these fields: " + "; ".join(issues), tokens) from exc
+        except (ValueError, KeyError, TypeError, ContractViolation):
+            pass
+        return None, tokens
+
     async def forward(self, actor, body, compact, charge):
+        data, _ = await self._messages(actor, body, compact, charge)
+        return data
+
+    async def _messages(self, actor, body, compact, charge):
         self.sequence += 1
         prefix = self.sdk / f"{self.sequence:04d}-{actor}"
         payload = json.dumps(body, ensure_ascii=False).encode()
-        key = charge(actor, len(payload), body["max_tokens"], compact)
+        key = None
+        if charge is not None:
+            key = charge(actor, len(payload), body["max_tokens"], compact)
         prefix.with_suffix(".request.json").write_bytes(payload)
         self.log(actor, "request", body)
         start = time.monotonic()
@@ -50,21 +97,21 @@ class LiveHarness(HarnessBackend):
             kind = event["type"]
             if kind == "message_start":
                 usage = event["message"]["usage"]
-                incoming = sum(
-                    usage.get(k, 0)
-                    for k in (
-                        "input_tokens",
-                        "cache_creation_input_tokens",
-                        "cache_read_input_tokens",
-                    )
+                counts = (
+                    usage["input_tokens"], usage.get("cache_creation_input_tokens", 0),
+                    usage.get("cache_read_input_tokens", 0),
                 )
+                if any(type(n) is not int or n < 0 for n in counts):
+                    raise ContractViolation("INVALID_USAGE")
+                incoming = sum(counts)
             elif kind == "message_delta":
                 outgoing = event["usage"]["output_tokens"]
             elif kind == "content_block_start" and event["content_block"]["type"] == "tool_use":
                 calls.append(event["content_block"]["name"])
-        if incoming is None or outgoing is None:
+        if incoming is None or type(outgoing) is not int or outgoing < 0:
             raise ContractViolation("MISSING_USAGE")
-        self.account(key, actor, incoming, outgoing, compact)
+        if charge is not None:
+            self.account(key, actor, incoming, outgoing, compact)
         stats = dict(
             index=self.sequence,
             actor=actor,
@@ -76,4 +123,4 @@ class LiveHarness(HarnessBackend):
         )
         self.log(actor, "usage", stats)
         print(json.dumps(stats), flush=True)
-        return data
+        return data, incoming + outgoing

@@ -11,6 +11,14 @@ from pydantic import BaseModel
 from anthill.contracts.errors import DomainError
 
 
+class InvalidProposal(DomainError):
+    """A metered response failed schema validation before a proposal could be built."""
+
+    def __init__(self, feedback: str, tokens: int) -> None:
+        super().__init__(feedback)
+        self.tokens = tokens
+
+
 class InvalidRoleConfiguration(DomainError, ValueError):
     """An agent role is missing, duplicated, or invalid."""
 

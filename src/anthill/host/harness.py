@@ -34,7 +34,12 @@ from anthill.topology.versions import entity_ref, topology_version
 
 
 def assignment(task, role, messages, initial, brief=None):
-    """Keep the full output contract with GDA. Other roles get the reported symptoms."""
+    """Keep the original report available for scope selection and diagnosis."""
+    symptoms = [s.description for s in task.goal.symptoms] if hasattr(task, "goal") else []
+    report = dict(symptoms=symptoms, messages=messages)
+    if role in (SCOPING, GENERAL) and symptoms:
+        report["source_quotes"] = [s.source_quote for s in task.goal.symptoms]
+        report["scope_seeds"] = task.scope_seeds
     if role == GENERAL:
         return dict(
             **(brief or {"question": task.question}),
@@ -47,18 +52,10 @@ def assignment(task, role, messages, initial, brief=None):
                 "Meanwhile investigate relevant alternatives, dependencies and masked faults. "
                 "Check coverage against the reported problem before finishing."
             ),
-            messages=messages,
+            **report,
         )
-    # The CTBench symptom sentence can end with the benchmark reporting instruction.
-    symptoms = [
-        s.description.removesuffix(
-            ", based on the current configuration framework, provide a minimal set of fault root causes."
-        )
-        for s in task.goal.symptoms
-    ]
     if role == SCOPING:
-        # Strip the trailing benchmark task label only, preserving the original Case for GDA.
-        symptoms = [re.sub(r"(?i)(?<=\S)\s+root causes?[.?!]?$", ".", s.rstrip()) for s in symptoms]
+        report["question"] = task.question
         goal = (
             "Select the smallest supported physical scope for the symptoms. "
             "Reuse existing IDs without rewriting them. "
@@ -77,7 +74,7 @@ def assignment(task, role, messages, initial, brief=None):
         )
     else:
         raise ContractViolation("UNKNOWN_ASSIGNMENT")
-    return dict(symptoms=symptoms, assignment=goal, messages=messages)
+    return dict(assignment=goal, **report)
 
 
 def _written_rows(tx, case, event):
@@ -112,7 +109,10 @@ def ledger_json(entries, symptoms, graph, topology):
     mentions = set()
     for symptom in symptoms:
         mentions.update(hint.upper() for hint in symptom.object_hints)
-        mentions.update(re.findall(r"[A-Z0-9_]+(?:[.-][A-Z0-9_]+)*", symptom.description.upper()))
+        if not getattr(symptom, "source_quote", None):
+            mentions.update(re.findall(
+                r"[A-Z0-9_]+(?:[.-][A-Z0-9_]+)*", symptom.description.upper(),
+            ))
     targets = {
         device.upper() for ref in graph.hypothesis_refs
         for device in graph.hypothesis(ref).fault_targets

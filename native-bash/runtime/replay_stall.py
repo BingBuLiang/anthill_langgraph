@@ -59,9 +59,11 @@ def replay(trace, question):
                 if role == GENERAL:
                     assert "fault root causes" in task["question"] and task["messages"]
                 else:
-                    assert "fault root causes" not in str(task) and "40.1.1.20" in str(
-                        task["symptoms"]
-                    )
+                    assert "40.1.1.20" in str(task["symptoms"])
+                    if role == SCOPING:
+                        assert "fault root causes" in task["question"]
+                    else:
+                        assert "fault root causes" not in str(task)
                 if role == VERIFIER:
                     assert task["messages"][0]["hypothesis"] == "H1@1"
             if role != SCOPING:

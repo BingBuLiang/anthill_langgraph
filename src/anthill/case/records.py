@@ -44,6 +44,7 @@ class Symptom(StrictModel):
         min_length=1,
         description="Reported behavior in the original problem.",
     )
+    source_quote: Ref | None = Field(default=None, exclude_if=lambda value: value is None)
     object_hints: tuple[Ref, ...] = Field(
         (), description="Objects named in connection with this symptom.",
     )

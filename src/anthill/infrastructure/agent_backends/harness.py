@@ -10,13 +10,15 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from pydantic import BaseModel
+
 from anthill.contracts.errors import ContractViolation, PermissionDenied, ToolCallbackTimeout
 from anthill.infrastructure.agent_backends.messages_mock import completion
 
 HERE = Path(__file__).resolve().parent
 
 
-def tool_batch(data, menu, *, forced_handoff=False):
+def tool_batch(data, menu, *, forced_handoff=False, decode=json.loads):
     """Bind ordered SDK callbacks to the complete provider response before any writes."""
     blocks = {}
     fragments = {}
@@ -25,7 +27,7 @@ def tool_batch(data, menu, *, forced_handoff=False):
     for line in data.splitlines():
         if not line.startswith("data:"):
             continue
-        event = json.loads(line[5:])
+        event = decode(line[5:])
         kind = event["type"]
         if kind == "content_block_start" and event["content_block"]["type"] == "tool_use":
             index = event["index"]
@@ -50,7 +52,7 @@ def tool_batch(data, menu, *, forced_handoff=False):
         if not isinstance(uid, str) or not uid or uid in ids:
             raise ContractViolation("INVALID_TOOL_ID")
         ids.add(uid)
-        args = json.loads("".join(fragments[index])) if fragments[index] else block["input"]
+        args = decode("".join(fragments[index])) if fragments[index] else block["input"]
         if not isinstance(args, dict):
             raise ContractViolation("INVALID_TOOL_ARGUMENTS")
         calls.append((name, args, uid))
@@ -74,9 +76,10 @@ class HarnessBackend:
         self.archive = archive
         self.sequence = 0
 
-    async def invoke_proposal(self, role, instructions, context, schema, *, max_tokens):
-        # Intake is an empty, conservative mock proposal. Host freezes the task.
-        return schema.model_validate({}), 0
+    async def invoke_proposal[T: BaseModel](
+        self, role: str, instructions: str, context: dict, schema: type[T], *, max_tokens: int,
+    ) -> tuple[T | None, int]:
+        return schema.model_validate(self.provider.interpret(context["question"])), 0
 
     def log(self, actor, kind, data):
         if self.archive:
