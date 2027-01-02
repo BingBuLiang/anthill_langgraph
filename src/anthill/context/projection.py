@@ -45,6 +45,7 @@ from anthill.context.observation import (
 from anthill.context.topology import focused_devices
 from anthill.context.topology_projection import project_query, project_topology
 from anthill.context.topology_selection import select_topology
+from anthill.context.wink_guidance import adaptive_guidance
 from anthill.context.working_set_projection import (
     RequestRevision, checked_omissions, evidence_locator, freeze, remaining, validate_candidate,
 )
@@ -121,7 +122,12 @@ def model_input(context, menu=()):
             and context["owner"] == context.get("instance_handle")):
         if guidance := diagnostic_read_guidance(visible):
             visible["stall_feedback"] = {**context["stall_feedback"], "guidance": guidance}
-    if menu and (guidance := recovery_guidance(visible, menu)):
+    # Use the same authorized view for capacity measurement and actual delivery.
+    # Keep correction counts and warnings, but avoid competing generic tool suggestions.
+    specific = adaptive_guidance(visible, menu)
+    if specific:
+        visible["pos_wink"] = {**context["pos_wink"], "guidance": specific}
+    if menu and (guidance := recovery_guidance(visible, () if specific else menu)):
         visible["stall_feedback"] = {**context["stall_feedback"], "guidance": guidance}
     if context.get("pos_wink"):
         # Keep receipt details, protocol repairs and correction budgets beside one Wink.

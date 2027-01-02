@@ -2,6 +2,7 @@
 
 import pytest
 from test_ca_a_structural_discovery import read, run_captures
+from test_hva_runtime import hypotheses
 from test_runtime_evaluation import CASE, WAIT
 from test_verifier_pos_wink import window
 
@@ -27,6 +28,34 @@ async def run_steps(tmp_path, monkeypatch, steps, mode="assist"):
         log = tx.diagnosis_events(CASE)
     turns = [e for e in log if e["kind"] == "invoked"]
     return log, turns, wires
+
+
+async def test_host_wink_repairs_missing_locations_on_the_wire(tmp_path, monkeypatch):
+    save = ("save_diagnosis", {"kind": "CONCLUDE", "hypothesis": "H1@1",
+                               "summary": "Failure on EXAMPLE. <locations>EXAMPLE</locations>"})
+    steps = [[hypotheses(1)], *([[save]] * 7), [WAIT]]
+    log, _, wires = await run_steps(tmp_path, monkeypatch, steps)
+    failures = [e["feedback"] for e in log if e.get("name") == "save_diagnosis"]
+    assert len(failures) == 7 and all(f["errors"][0]["path"] == "locations" for f in failures)
+    hints = [ctx for ctx in wires if ctx.get("pos_wink")]
+    assert hints
+    for ctx in hints:
+        hint = ctx["pos_wink"]["guidance"]
+        assert "locations" in hint and "summary" in hint and "array" in hint
+        assert "update_hypothesis" not in str(ctx.get("stall_feedback"))
+
+
+@pytest.mark.parametrize("mode", ["assist", "shadow", "off"])
+async def test_empty_search_wink_points_to_another_visible_capture(tmp_path, monkeypatch, mode):
+    steps = [[read("ip addr")], [read("ip route")], [search("next")], [search("next")], [WAIT]]
+    _, turns, wires = await run_steps(tmp_path, monkeypatch, steps, mode)
+    if mode != "assist":
+        assert all("pos_wink" not in wire for wire in wires)
+        return
+    assert turns[4]["pos_wink"]["attempted"]
+    hint = wires[4]["pos_wink"]["guidance"]
+    assert "next" in hint and "O1" in hint and "O2 L1" in hint
+    assert "next hop" not in hint
 
 
 @pytest.mark.parametrize("mode", ["assist", "shadow", "off"])
