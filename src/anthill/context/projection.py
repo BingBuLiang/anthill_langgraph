@@ -122,16 +122,20 @@ def model_input(context, menu=()):
             and context["owner"] == context.get("instance_handle")):
         if guidance := diagnostic_read_guidance(visible):
             visible["stall_feedback"] = {**context["stall_feedback"], "guidance": guidance}
+    # Resolve task-local pins before constructing any model-facing cross-references.
+    aliases = context["projection"].get("_cognition_ids")
+    if context.get("pos_wink"):
+        visible = public_refs(visible, aliases)
     # Use the same authorized view for capacity measurement and actual delivery.
     # Keep correction counts and warnings, but avoid competing generic tool suggestions.
     specific = adaptive_guidance(visible, menu)
     if specific:
-        visible["pos_wink"] = {**context["pos_wink"], "guidance": specific}
+        visible["pos_wink"] = {**visible["pos_wink"], "guidance": specific}
     if menu and (guidance := recovery_guidance(visible, () if specific else menu)):
-        visible["stall_feedback"] = {**context["stall_feedback"], "guidance": guidance}
+        visible["stall_feedback"] = {**visible["stall_feedback"], "guidance": guidance}
     if context.get("pos_wink"):
         # Keep receipt details, protocol repairs and correction budgets beside one Wink.
-        if repeat := context.get("repetition_feedback"):
+        if repeat := visible.get("repetition_feedback"):
             visible["repetition_feedback"] = repetition_with_wink(repeat)
         stall = visible.get("stall_feedback", {})
         if stall.get("reason_code") in {"REPEATED_READ", "REPEATED_NO_PROGRESS"}:
@@ -140,7 +144,7 @@ def model_input(context, menu=()):
             if tip:
                 visible["stall_feedback"]["guidance"] = tip
     finalization_guidance(visible, menu)
-    return public_refs(visible, context["projection"].get("_cognition_ids"))
+    return visible if context.get("pos_wink") else public_refs(visible, aliases)
 
 
 def _visible_cli(action):
