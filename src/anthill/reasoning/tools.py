@@ -35,7 +35,8 @@ class UpdateClaimTool:
     name = "update_claim"
     input_model = UpdateClaim
     description = (
-        "Create or update up to 8 Claims. Check that every source justifies the finding. Omit unused fields. "
+        "Create or update up to 8 Claims. Check each factual detail against the cited sources. "
+        "Narrow the Claim or add sources if any part lacks support. Omit unused fields. "
         "Reuse prior findings by exact version. Split only independently useful judgments. "
         "Use local:name within this call only. Retry only failed or blocked items, replacing successful "
         "local references with returned versions. For a failed link alone use the returned ref.\n"

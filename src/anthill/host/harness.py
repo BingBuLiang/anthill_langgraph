@@ -806,6 +806,8 @@ class HarnessTools:
         self.reminder = (
             f"Review the assigned hypothesis after {rounds} rounds without a Claim change. "
             f"{spans}Use update_claim for supported findings or a valid counterexample. "
+            "Check that the cited Evidence supports every factual detail of each Claim, "
+            "including the device, values and conditions. "
             "If ready, report the verdict, coverage and gaps. Otherwise identify the missing "
             "condition that could change the verdict. Send independent leads via INFORM."
         )

@@ -51,6 +51,8 @@ def test_q81_exploration_remains_advisory_despite_distinct_reads(capture):
             notices[step] = notice
     assert list(notices) == [8, *range(16, 144, 16)]
     assert "update_claim" in notices[8] and "counterexample" in notices[8]
+    assert all("cited Evidence supports every factual detail of each Claim" in text
+               for text in notices.values())
     assert "new spans" in notices[112] and "report" in notices[128]
     assert all(text.isascii() for text in notices.values())
     assert tools.new_spans == 33 and tools.exploration_rounds == 143
