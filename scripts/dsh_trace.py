@@ -54,9 +54,12 @@ def export(directory):
         response = req.with_name(stem + ".response.sse")
         stats = usage.get(int(stem.split("-")[0]), {})
         texts, ids, fragments = [], {}, {}
-        if response.exists():
-            for line in response.read_text().splitlines():
-                if not line.startswith("data:"):
+        messages = req.with_name(stem + ".messages.sse")
+        if not messages.exists():
+            messages = response
+        if messages.exists():
+            for line in messages.read_text().splitlines():
+                if not line.startswith("data:") or line[5:].strip() == "[DONE]":
                     continue
                 e = json.loads(line[5:])
                 if e.get("content_block", {}).get("type") == "tool_use":

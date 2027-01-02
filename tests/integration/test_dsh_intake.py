@@ -12,7 +12,9 @@ from anthill.case.records import OutputSpec
 from anthill.entrypoints.input import StartDiagnosisCommand, freeze_task
 from anthill.entrypoints.interpretation import TaskInterpretationError, draft_interpretation
 from anthill.entrypoints.task_admission import interpret_request
+from anthill.entrypoints.task_interpreter import QuestionProposal
 from anthill.host.budget import BudgetLedger, BudgetResource
+from anthill.host.exceptions import ModelCallFailed
 from anthill.host.harness import assignment
 from anthill.host.history import GENERAL, SCOPING, VERIFIER
 from anthill.infrastructure.agent_backends.deepseek_live import LiveHarness
@@ -45,9 +47,9 @@ def binary(tmp_path):
 
 @pytest.mark.parametrize(("base_url", "endpoint"), [
     ("https://api.deepseek.com/", "https://api.deepseek.com/anthropic/v1/messages"),
-    ("http://localhost:8000", "http://localhost:8000/v1/messages"),
+    ("https://api.deepseek.com/v1", "https://api.deepseek.com/anthropic/v1/messages"),
     ("https://proxy.test/anthropic/", "https://proxy.test/anthropic/v1/messages"),
-    ("https://proxy.test/api/v1/", "https://proxy.test/api/v1/messages"),
+    ("https://proxy.test/anthropic/v1/", "https://proxy.test/anthropic/v1/messages"),
 ])
 async def test_messages_endpoint(binary, tmp_path, monkeypatch, base_url, endpoint):
     async def post(client, url, *, headers, content):
@@ -452,3 +454,108 @@ async def test_q45_incomplete_hints_do_not_replace_question_or_authority(intake)
         assert "incomplete" in prompt["hint_usage"]
         assert "evidence" in prompt["hint_usage"]
     assert "question" not in assignment(task, VERIFIER, [], True)
+
+
+def chat_stream(deltas, finish="tool_calls", usage=None):
+    chunks = [dict(choices=[dict(index=0, delta=d, finish_reason=None)]) for d in deltas]
+    chunks.append(dict(choices=[dict(index=0, delta={}, finish_reason=finish)]))
+    if usage is not None:
+        chunks.append(dict(choices=[], usage=usage))
+    return "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks) + "data: [DONE]\n\n"
+
+
+@pytest.mark.parametrize(("base_url", "endpoint"), [
+    ("http://localhost:8000", "http://localhost:8000/v1/chat/completions"),
+    ("http://localhost:8000/v1/", "http://localhost:8000/v1/chat/completions"),
+    ("https://proxy.test/api/v1/", "https://proxy.test/api/v1/chat/completions"),
+])
+async def test_chat_interpretation(binary, tmp_path, monkeypatch, base_url, endpoint):
+    async def post(client, url, *, headers, content):
+        assert url == endpoint
+        assert headers["Authorization"] == "Bearer test-key"
+        assert "x-api-key" not in headers
+        body = json.loads(content)
+        assert body["model"] == "custom"
+        assert body["stream_options"]["include_usage"]
+        assert body["messages"] == [
+            {"role": "system", "content": "instructions"},
+            {"role": "user", "content": QUESTION},
+        ]
+        assert body["tools"][0]["function"]["name"] == "interpret_task"
+        assert "symptoms" in body["tools"][0]["function"]["parameters"]["properties"]
+        raw = json.dumps(REPORT)
+        data = chat_stream([
+            dict(reasoning_content="internal"),
+            dict(tool_calls=[dict(index=0, id="call1", function=dict(
+                name="interpret_task", arguments=raw[:10]))]),
+            dict(tool_calls=[dict(index=0, function=dict(arguments=raw[10:]))]),
+        ], usage=dict(prompt_tokens=31, completion_tokens=20, prompt_cache_hit_tokens=12))
+        return httpx.Response(200, text=data, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    model = LiveHarness(binary, "test-key", tmp_path, base_url=base_url, model="custom")
+    result, tokens = await model.invoke_interpretation(
+        "instructions", QUESTION, QuestionProposal, max_tokens=20000,
+    )
+    assert list(result.symptoms) == [SLOW]
+    assert tokens == 51
+
+
+async def test_chat_parallel_calls_and_results(binary, tmp_path, monkeypatch):
+    from anthill.infrastructure.agent_backends.harness import tool_batch
+
+    async def post(client, url, *, headers, content):
+        body = json.loads(content)
+        assistant, result, user = body["messages"]
+        assert assistant["tool_calls"][0]["id"] == result["tool_call_id"] == "prev"
+        assert json.loads(assistant["tool_calls"][0]["function"]["arguments"]) == {"x": 1}
+        assert result == dict(role="tool", tool_call_id="prev", content="Tool error: failed")
+        assert user == dict(role="user", content="retry")
+        data = chat_stream([
+            dict(content="checking"),
+            dict(tool_calls=[
+                dict(index=0, id="a", function=dict(name="read", arguments='{"x":')),
+                dict(index=1, id="b", function=dict(name="read", arguments='{"x":')),
+            ]),
+            dict(tool_calls=[dict(index=i, function=dict(arguments=str(i) + "}")) for i in (1, 0)]),
+        ], usage=dict(prompt_tokens=31, completion_tokens=20))
+        return httpx.Response(200, text=data, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    model = LiveHarness(binary, "dummy", tmp_path, base_url="http://localhost:8000")
+    settled = []
+    model.account = lambda *args: settled.append(args)
+    body = dict(model="test", max_tokens=100, thinking=dict(type="disabled"), messages=[
+        dict(role="assistant", content=[
+            dict(type="tool_use", id="prev", name="read", input={"x": 1}),
+        ]),
+        dict(role="user", content=[
+            dict(type="tool_result", tool_use_id="prev", is_error=True,
+                 content=[dict(type="text", text="failed")]),
+            dict(type="text", text="retry"),
+        ]),
+    ])
+    data = await model.forward("A1", body, False, lambda *args: "reservation")
+    assert tool_batch(data, {"read"}) == [("read", {"x": 0}, "a"), ("read", {"x": 1}, "b")]
+    assert settled == [("reservation", "A1", 31, 20, False)]
+    assert (tmp_path / "sdk/0001-A1.messages.sse").read_text() == data
+    assert "[DONE]" in (tmp_path / "sdk/0001-A1.response.sse").read_text()
+
+
+def test_chat_rejects_incomplete_responses():
+    from anthill.contracts.errors import ContractViolation
+    from anthill.infrastructure.agent_backends.dsh_chat import messages_stream
+
+    data = chat_stream([dict(content="ok")], "stop", dict(prompt_tokens=1, completion_tokens=2))
+    assert "text_delta" in messages_stream(data, "test", 1)
+    with pytest.raises(ContractViolation, match="INCOMPLETE_MODEL_RESPONSE"):
+        messages_stream(data.split("[DONE]")[0].rsplit("data:", 1)[0], "test", 1)
+    with pytest.raises(ContractViolation, match="MISSING_USAGE"):
+        messages_stream(chat_stream([], "stop"), "test", 1)
+
+
+async def test_chat_oversize_rejected_before_dispatch(binary, tmp_path):
+    model = LiveHarness(binary, "dummy", tmp_path, base_url="http://localhost:8000")
+    with pytest.raises(ModelCallFailed, match="DSH_REQUEST_TOO_LARGE"):
+        await model.invoke_interpretation("test", QUESTION, QuestionProposal, max_tokens=10)
+    assert model.sequence == 0

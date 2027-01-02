@@ -75,7 +75,7 @@ umask 077
 [ -f .env ] || cp .env.example .env
 ```
 
-用编辑器在 `.env` 中填写 `OPENAI_API_KEY`，值为 DeepSeek API 密钥。官方服务使用 `OPENAI_BASE_URL=https://api.deepseek.com`。自建服务须兼容 Anthropic Messages，将 `OPENAI_BASE_URL` 设为 `/v1/messages` 之前的地址（例如 `http://localhost:8000` 或 `http://localhost:8000/anthropic`），末尾已有 `/v1` 时不会重复追加。保留 `ANTHILL_DIAGNOSE=true` 和 `ANTHILL_TRACE_REPLAY_ENABLED=true`。终端中已导出的同名环境变量优先。不要将密钥写入命令行或提交到 Git。
+用编辑器在 `.env` 中填写 `OPENAI_API_KEY`，值为 DeepSeek API 密钥。官方服务使用 `OPENAI_BASE_URL=https://api.deepseek.com`。自建 DeepSeek 默认使用 OpenAI Chat Completions，设置 `OPENAI_BASE_URL=http://localhost:8000/v1` 和 `OPENAI_MODEL=服务部署的模型名`，请求发往 `/v1/chat/completions`。服务需支持流式工具调用并返回 usage。自建 Anthropic Messages 服务请使用以 `/anthropic` 或 `/anthropic/v1` 结尾的地址。保留 `ANTHILL_DIAGNOSE=true` 和 `ANTHILL_TRACE_REPLAY_ENABLED=true`。终端中已导出的同名环境变量优先。不要将密钥写入命令行或提交到 Git。
 
 下面的示例运行 Q1，整个 Case 共用 50 次模型调用和 480 秒的上限。按授权调整预算。调用次数上限不等同于金额上限，也不保证完成诊断。
 

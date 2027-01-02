@@ -10,8 +10,8 @@ from anthill.agents.models import InvalidProposal
 from anthill.contracts.base import strict_json
 from anthill.contracts.errors import ContractViolation
 from anthill.host.exceptions import ModelCallFailed
+from anthill.infrastructure.agent_backends.dsh_chat import chat_request, messages_stream
 from anthill.infrastructure.agent_backends.harness import HarnessBackend, tool_batch
-
 
 DEEPSEEK_BASE_URL = "https://api.deepseek.com"
 
@@ -19,15 +19,18 @@ DEEPSEEK_BASE_URL = "https://api.deepseek.com"
 class LiveHarness(HarnessBackend):
     runtime_id = "dsh"
 
-    def __init__(self, binary, api_key, directory, *, base_url=DEEPSEEK_BASE_URL, roles=None):
+    def __init__(
+        self, binary, api_key, directory, *, base_url=DEEPSEEK_BASE_URL, model=None, roles=None,
+    ):
         super().__init__(binary, None, directory / "dsh.jsonl")
         self.api_key = api_key
-        base_url = base_url.rstrip("/")
+        base_url = base_url.rstrip("/").removesuffix("/v1")
         if base_url == DEEPSEEK_BASE_URL:
             base_url += "/anthropic"
-        if not base_url.endswith("/v1"):
-            base_url += "/v1"
-        self.messages_url = base_url + "/messages"
+        self.chat = not base_url.endswith("/anthropic")
+        if self.chat and model:
+            self.model_id = model
+        self.endpoint = base_url + ("/v1/chat/completions" if self.chat else "/v1/messages")
         self.workspace_dir = directory / "workspace"
         self.session_dir = directory / "sessions"
         self.sdk = directory / "sdk"
@@ -50,10 +53,12 @@ class LiveHarness(HarnessBackend):
                 name=name, description=schema.__doc__, input_schema=schema.model_json_schema(),
             )],
         )
-        if len(json.dumps(body, ensure_ascii=False).encode()) + body["max_tokens"] > max_tokens:
-            raise ModelCallFailed("DSH_REQUEST_TOO_LARGE", stage="BEFORE_DISPATCH")
         try:
-            data, tokens = await self._messages("task-interpreter", body, False, None)
+            data, tokens = await self._messages(
+                "task-interpreter", body, False, None, admission_limit=max_tokens,
+            )
+        except ModelCallFailed:
+            raise
         except httpx.HTTPError as exc:
             raise ModelCallFailed("PROVIDER_ERROR") from exc
         except (ValueError, KeyError, TypeError, ContractViolation) as exc:
@@ -76,10 +81,17 @@ class LiveHarness(HarnessBackend):
         data, _ = await self._messages(actor, body, compact, charge)
         return data
 
-    async def _messages(self, actor, body, compact, charge):
+    async def _messages(self, actor, body, compact, charge, *, admission_limit=None):
+        if self.chat:
+            body = chat_request(body)
+            headers = {"Authorization": f"Bearer {self.api_key}"}
+        else:
+            headers = {"x-api-key": self.api_key, "anthropic-version": "2023-06-01"}
+        payload = json.dumps(body, ensure_ascii=False).encode()
+        if admission_limit is not None and len(payload) + body["max_tokens"] > admission_limit:
+            raise ModelCallFailed("DSH_REQUEST_TOO_LARGE", stage="BEFORE_DISPATCH")
         self.sequence += 1
         prefix = self.sdk / f"{self.sequence:04d}-{actor}"
-        payload = json.dumps(body, ensure_ascii=False).encode()
         key = None
         if charge is not None:
             key = charge(actor, len(payload), body["max_tokens"], compact)
@@ -88,17 +100,15 @@ class LiveHarness(HarnessBackend):
         start = time.monotonic()
         async with httpx.AsyncClient(timeout=110) as client:
             response = await client.post(
-                self.messages_url,
-                headers={
-                    "x-api-key": self.api_key,
-                    "anthropic-version": "2023-06-01",
-                    "content-type": "application/json",
-                },
+                self.endpoint, headers={**headers, "content-type": "application/json"},
                 content=payload,
             )
         prefix.with_suffix(".response.sse").write_bytes(response.content)
         response.raise_for_status()
         data = response.text
+        if self.chat:
+            data = messages_stream(data, self.model_id, self.sequence)
+            prefix.with_suffix(".messages.sse").write_text(data)
         calls = []
         incoming = outgoing = None
         for line in data.splitlines():
