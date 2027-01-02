@@ -24,10 +24,31 @@ def scoring_line(
     location: FaultLocation, selection: TaskOutputSelection, output: OutputSpec, field: str,
 ) -> str:
     """Validate one explicitly selected CTBench row; never interpret its fault object."""
-    def issue(key: str, message: str) -> ReferenceIssue:
-        return ReferenceIssue("CTBENCH", "ANSWER_FIELDS", f"{field}.{key}", "", guidance=message)
+    errors = _line_errors(location, selection, output, field)
+    if errors:
+        raise _output_issue(errors)
+    locator = "destination-IP" if selection.destination is not None else "fault-port"
+    label = scoring_locators(output, selection.fault_reason)[locator]
+    return (output.delimiter or ";").join((location.device, selection.destination or selection.fault_port, label))
+
+
+def _output_issue(errors):
+    first = errors[0]
+    return ReferenceIssue("CTBENCH", "ANSWER_FIELDS", first["path"], "",
+                          guidance=first["message"], details={"output_errors": errors})
+
+
+def _line_errors(location, selection, output, field):
+    errors = []
+
+    def issue(key, message):
+        errors.append({"path": f"{field}.{key}" if key else field, "message": message})
 
     labels = scoring_locators(output, selection.fault_reason)
+    delimiter = output.delimiter or ";"
+    values = {"destination-IP": selection.destination, "fault-port": selection.fault_port}
+    fields = {"destination-IP": "destination", "fault-port": "fault_port"}
+    supplied = [locator for locator, value in values.items() if value is not None]
     if not labels:
         labels_note = "; ".join(
             f"{locator}: {', '.join(categories)}"
@@ -36,45 +57,50 @@ def scoring_line(
         message = "Use a listed CTBench category, not a natural-language mechanism explanation."
         if labels_note:
             message += f" Allowed categories by locator: {labels_note}."
-        raise issue("fault_reason", message)
-    values = {"destination-IP": selection.destination, "fault-port": selection.fault_port}
-    fields = {"destination-IP": "destination", "fault-port": "fault_port"}
-    supplied = {locator for locator, value in values.items() if value is not None}
-    if not supplied and len(labels) > 1:
-        raise issue("fault_reason", "For this category supply exactly one of destination and fault_port.")
-    for locator in values:
-        if locator in supplied and locator not in labels:
-            raise issue(fields[locator], f"Omit {fields[locator]}; it does not match this category.")
-    if len(supplied) > 1:
-        raise issue("fault_reason", "Supply exactly one matching locator: destination or fault_port.")
-    locator = next(iter(supplied or labels))
-    label = labels[locator]
-    value = values[locator]
-    key = fields[locator]
-    if not value:
-        raise issue(key, f"Supply {key} for the selected CTBench category.")
-    if locator == "destination-IP":
-        try:
-            ip_address(value)
-        except ValueError as exc:
-            raise issue(key, "Supply one IPv4 or IPv6 address without a prefix length.") from exc
-        if "%" in value:
-            raise issue(key, "Supply one destination IP without a zone identifier.")
+        issue("fault_reason", message)
+    elif len(labels) > 1:
+        if not supplied:
+            issue("", "Provide exactly one of destination (route fault) or fault_port (port fault).")
+        elif len(supplied) > 1:
+            for key in fields.values():
+                issue(key, "Keep exactly one of destination (route fault) or fault_port (port fault).")
     else:
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:/+-]*", value):
-            raise issue(key, "Supply a single observed interface identifier without spaces.")
-    delimiter = output.delimiter or ";"
+        required = next(iter(labels))
+        for locator in supplied:
+            if locator != required:
+                issue(fields[locator], f"Omit {fields[locator]}. This category requires {fields[required]}.")
+        if required not in supplied:
+            issue(fields[required], f"Supply {fields[required]} for the selected CTBench category.")
+
+    for locator in supplied:
+        key, value = fields[locator], values[locator]
+        if locator == "destination-IP":
+            try:
+                ip_address(value)
+            except ValueError:
+                issue(key, "Supply one IPv4 or IPv6 address without a prefix length.")
+                continue
+            if "%" in value:
+                issue(key, "Supply one destination IP without a zone identifier.")
+                continue
+        elif not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:/+-]*", value):
+            issue(key, "Supply a single observed interface identifier without spaces.")
+            continue
+        if delimiter in value or ";" in value:
+            issue(key, "Supply one printable ASCII field with no delimiter or whitespace.")
+
     device = location.device
     if not device:
-        raise issue("location_index", "Select a fault location with a uniquely resolved device.")
-    for field_name, token in (("location_index", device), (key, value)):
-        if not token.isascii() or delimiter in token or any(
-            c == ";" or c.isspace() or not c.isprintable() for c in token
-        ):
-            raise issue(field_name, "Supply one printable ASCII field with no delimiter or whitespace.")
-    if not label.isascii() or not label.isprintable() or delimiter in label or ";" in label:
-        raise issue("fault_reason", "The configured category cannot be encoded as one CTBench field.")
-    return delimiter.join((device, value, label))
+        issue("location_index", "Select a fault location with a uniquely resolved device.")
+    elif not device.isascii() or delimiter in device or any(
+        c == ";" or c.isspace() or not c.isprintable() for c in device
+    ):
+        issue("location_index", "Supply one printable ASCII field with no delimiter or whitespace.")
+    if len(supplied) == 1 and supplied[0] in labels:
+        label = labels[supplied[0]]
+        if not label.isascii() or not label.isprintable() or delimiter in label or ";" in label:
+            issue("fault_reason", "The configured category cannot be encoded as one CTBench field.")
+    return errors
 
 
 def scoring_fields(text: str) -> tuple[list[tuple[str, ...]], str | None]:
@@ -130,9 +156,14 @@ def _closed_reason_set(text: str) -> tuple[tuple[str, ...], str | None]:
 def validate_outputs(locations, selections, output):
     if not selections:
         raise ReferenceIssue("CTBENCH", "ANSWER_FIELDS", "output_selections", "",
-                             guidance="Provide the required output selections for this Result.")
+                             guidance="No output rows provided. Add outputs for the faults to report. "
+                                      "Each row needs fault_reason and exactly one applicable field "
+                                      "(destination or fault_port). Keep supported fault locations.")
+    errors = []
     for index, item in enumerate(selections):
-        scoring_line(locations[item.location_index], item, output, f"output_selections[{index}]")
+        errors.extend(_line_errors(locations[item.location_index], item, output, f"output_selections[{index}]"))
+    if errors:
+        raise _output_issue(errors)
 
 
 def _reason_labels(question: str, family: str) -> dict[str, str]:

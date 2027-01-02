@@ -73,6 +73,8 @@ class SaveDiagnosisTool:
                 for issue in error.errors()
             ]}
         except ReferenceIssue as error:
+            if error.code == "CTBENCH_ANSWER_FIELDS" and error.details.get("output_errors"):
+                return {"status": "FAILED", "errors": error.details["output_errors"]}
             return {"status": "FAILED", "errors": [{"path": error.field, "message": error.guidance,
                      **({"current_ref": error.details["current_ref"]} if "current_ref" in error.details else {}),
                      **({"refs": [row["source"] for row in error.details.get("conflicts", ()) if row.get("source")]}
@@ -126,6 +128,14 @@ def submit_result(tx, case_id, actor, action: SaveDiagnosis, *, snapshot, check_
             topology_basis=lambda _: snapshot(tx, case_id)[1].citation_basis(),
         )
     except ReferenceIssue as error:
+        if error.code == "CTBENCH_ANSWER_FIELDS":
+            if error.field == "output_selections":
+                targets = ", ".join(f"locations[{i}].outputs ({loc.device})" for i, loc in enumerate(action.locations))
+                error.guidance += f" Available output fields: {targets}."
+            else:
+                proposal = action.model_dump(exclude_unset=True)
+                for issue in error.details.get("output_errors", ()):
+                    issue["path"] = result_field(issue["path"], proposal)
         error.field = result_field(error.field, action)
         raise
 
@@ -171,7 +181,9 @@ def reject_result(error, field, result_ref, action, current, delivered, report_g
             "Use a valid Evidence ID or a delivered grounded Claim version."
         )
     elif code == "CTBENCH_ANSWER_FIELDS":
-        guidance = "Correct the output selection with save_diagnosis. Changing finish_diagnosis.note cannot change it."
+        guidance = message
+        if result_ref is not None:
+            guidance += " Correct the output with save_diagnosis. Changing finish_diagnosis.note cannot change it."
     elif result_ref is None and action.kind == "CONCLUDE" and code in {
         "RCA_REPORT_TARGET_MISMATCH", "RCA_REPORT_NOT_CITED_OR_DELIVERED",
         "RCA_INDEPENDENT_HVA_REPORT_REQUIRED",
