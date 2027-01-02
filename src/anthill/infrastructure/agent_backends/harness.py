@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import secrets
 import threading
 from concurrent.futures import wait
@@ -100,9 +101,18 @@ class HarnessBackend:
         pending = None
         failure = None
         running = set()
+        closing = False
+        callback = None
+        timed_out = None
+
+        def cancel_callback():
+            if callback is not None and not callback.done() and not callback.cancelling():
+                callback.cancel()
 
         async def handle(path, wire):
-            nonlocal pending
+            nonlocal pending, callback
+            if closing:
+                raise asyncio.CancelledError
             if failure:
                 raise failure
             body = json.loads(wire)
@@ -114,6 +124,11 @@ class HarnessBackend:
                 expected = dict(name=name, args=args, call_id=uid)
                 if json.dumps(body, sort_keys=True) != json.dumps(expected, sort_keys=True):
                     raise ContractViolation("UNEXPECTED_TOOL_CALLBACK")
+                # The serial HTTP server admits one tool at a time. A cancelled
+                # cross-thread Future does not prove the asyncio task has exited.
+                callback = asyncio.current_task()
+                if failure:
+                    raise failure
                 output = await tools.invoke(calls, ordinal, prior)
                 pending = (calls, prior, ordinal + 1) if ordinal + 1 < len(calls) else None
                 if self.runtime_id == "dsh":
@@ -169,7 +184,7 @@ class HarnessBackend:
                 pass
 
             def do_POST(self):
-                nonlocal failure
+                nonlocal failure, timed_out
                 if self.path not in (key, key + "/v1/messages"):
                     self.send_error(404)
                     return
@@ -177,10 +192,12 @@ class HarnessBackend:
                 if not 0 < size <= 2_000_000:
                     self.send_error(413)
                     return
+                batch = pending if self.path == key else None
                 future = asyncio.run_coroutine_threadsafe(
                     handle(self.path, self.rfile.read(size)), loop
                 )
-                running.add(future)
+                if self.path != key:
+                    running.add(future)
                 try:
                     # A completed callback can itself raise TimeoutError.
                     done, _ = wait((future,), timeout=135)
@@ -190,7 +207,11 @@ class HarnessBackend:
                         raise TimeoutError()
                     mime, data = future.result()
                 except Exception as exc:
-                    failure = failure or exc
+                    if failure is None:
+                        failure = exc
+                        if isinstance(exc, ToolCallbackTimeout):
+                            timed_out = batch
+                            loop.call_soon_threadsafe(cancel_callback)
                     upstream = getattr(getattr(failure, "response", None), "status_code", None)
                     if isinstance(failure, TimeoutError):
                         self.send_error(504)
@@ -232,6 +253,29 @@ class HarnessBackend:
                     DSH_SYSTEM_PROMPT=role.instructions,
                 ),
             )
+
+            async def close_session():
+                if callback is not None:
+                    await asyncio.wait((callback,))
+                try:
+                    await asyncio.to_thread(sdk.close)
+                finally:
+                    await asyncio.to_thread(server.shutdown)
+                if timed_out is None:
+                    return
+                if callback and not callback.cancelled() and (error := callback.exception()):
+                    logging.error("Tool failed after callback timeout", exc_info=error)
+                if self.archive:
+                    calls, _, ordinal = timed_out
+                    name, _, uid = calls[ordinal]
+                    try:
+                        self.log(actor, "tool_callback_timeout", dict(
+                            name=name, call_id=uid, ordinal=ordinal,
+                            **tools.callback_status(calls, ordinal),
+                        ))
+                    except Exception:
+                        logging.exception("Could not audit tool callback timeout for %s", actor)
+
             threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
             try:
                 if resume:
@@ -253,10 +297,21 @@ class HarnessBackend:
                     raise failure from exc
                 raise
             finally:
+                closing = True
                 for future in tuple(running):
                     future.cancel()
-                await asyncio.to_thread(sdk.close)
-                await asyncio.to_thread(server.shutdown)
+                cancel_callback()
+                # Never let a second cancellation interrupt external settlement.
+                cleanup = asyncio.create_task(close_session())
+                cancelled = None
+                while not cleanup.done():
+                    try:
+                        await asyncio.wait((cleanup,))
+                    except asyncio.CancelledError as exc:
+                        cancelled = exc
+                cleanup.result()
+                if cancelled:
+                    raise cancelled
 
     def __enter__(self):
         import shlex

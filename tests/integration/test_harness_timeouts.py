@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock
 from urllib.parse import urlsplit
 
 import pytest
-from test_harness_topology import CASE, GDA, HVA, MASTER, VRRP, Offline, run
+from test_harness_topology import CASE, GDA, HVA, MASTER, VRRP, Offline, read, run
 
 from anthill.contracts.errors import PermissionDenied, ToolCallbackTimeout
 from anthill.host.exceptions import BudgetExceeded
@@ -28,12 +28,17 @@ async def test_callback_failure_survives_next_request(tmp_path, monkeypatch, err
     codes = []
     started = threading.Event()
     release = asyncio.Event()
+    callbacks = []
 
     async def invoke(*args):
+        callbacks.append(asyncio.current_task())
         started.set()
         if error:
             raise error()
-        await release.wait()
+        try:
+            await release.wait()
+        finally:
+            await asyncio.sleep(0)
         return {}
 
     def wait_for_callback(futures, timeout):
@@ -73,10 +78,13 @@ async def test_callback_failure_survives_next_request(tmp_path, monkeypatch, err
         actor="A4", role="test", roles={"test": SimpleNamespace(instructions="test")},
         menu={"probe": {}}, handoff=False, yielded=False, reminder=None,
         invoke=AsyncMock(side_effect=invoke),
+        callback_status=lambda calls, ordinal: dict(
+            turn=None, action_recorded=False, delivery_confirmed=False,
+        ),
     )
     model = harness.HarnessBackend.__new__(harness.HarnessBackend)
     model.root = model.launcher = tmp_path
-    model.archive = None
+    model.archive = tmp_path / "dsh.jsonl"
     model.sequence = 0
     model.provider = lambda *_: ("probe", {})
     try:
@@ -85,6 +93,16 @@ async def test_callback_failure_survives_next_request(tmp_path, monkeypatch, err
         assert type(caught.value) is (error or ToolCallbackTimeout)
         assert codes == [200, status, status]
         assert model.sequence == tools.invoke.await_count == 1
+        audits = [row for row in map(json.loads, model.archive.read_text().splitlines())
+                  if row["kind"] == "tool_callback_timeout"]
+        if error is None:
+            assert callbacks[0].cancelled()
+            assert audits == [dict(actor="A4", kind="tool_callback_timeout", data=dict(
+                call_id="tool_1_0", name="probe", ordinal=0, turn=None,
+                action_recorded=False, delivery_confirmed=False,
+            ))]
+        else:
+            assert not audits
     finally:
         release.set()
 
@@ -102,6 +120,10 @@ async def test_verifier_failure_preserves_commit(tmp_path, monkeypatch, error, r
             return await session(self, tools, prompt, charge)
         except TimeoutError:
             assert tools.role == HVA
+            assert tools.callback_status(tools._turn_calls, 0) == dict(
+                turn=tools.turn, action_recorded=True, delivery_confirmed=False,
+            )
+            assert tools.callback_status(list(tools._turn_calls), 0)["turn"] is None
             raise error() from None
 
     monkeypatch.setattr(Offline, "run_session", fail_after_claim)
@@ -126,6 +148,35 @@ async def test_verifier_failure_preserves_commit(tmp_path, monkeypatch, error, r
         assert not tx.relations(CASE)
         for row in tx.instances(CASE).values():
             assert row["status"] == "DONE" and not row["turn"]
+
+
+@pytest.mark.parametrize("dispatched", [False, True])
+async def test_cancelled_read_settles_once(tmp_path, monkeypatch, dispatched):
+    from anthill.host.budget import BudgetResource
+    from anthill.network.gateway import GatekeepingReadGateway
+
+    session = Offline.run_session
+
+    async def interrupted(self, tools, prompt, charge):
+        with pytest.raises(asyncio.CancelledError):
+            await session(self, tools, prompt, charge)
+        raise ToolCallbackTimeout()
+
+    monkeypatch.setattr(Offline, "run_session", interrupted)
+    gateway_read = AsyncMock(side_effect=asyncio.CancelledError)
+    monkeypatch.setattr(GatekeepingReadGateway, "read", gateway_read)
+    monkeypatch.setattr(GatekeepingReadGateway, "was_dispatched", lambda *_: dispatched)
+    store, _ = await run(tmp_path, {"EXAMPLE": {VRRP: MASTER}}, [read(VRRP)], live=True)
+    with store.transaction(write=False) as tx:
+        events = tx.diagnosis_events(CASE)
+        action, = [e for e in events if e.get("name") == "read_cli" and e["kind"] == "action"]
+        assert action["feedback"]["status"] == "FAILED"
+        assert sum(e["kind"] == "read_unconfirmed" for e in events) == int(dispatched)
+        budget = tx.budget(CASE)[1]
+        assert sum(r.get(BudgetResource.NETWORK_READ, 0)
+                   for r in budget.reservations.values()) == int(dispatched)
+        gateway_read.assert_awaited_once()
+        assert not tx.observations(CASE)
 
 
 async def test_case_timer_expiry(tmp_path, monkeypatch):

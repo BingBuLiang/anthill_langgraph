@@ -1,5 +1,6 @@
 """Case-bound SDK domain tool adapter and checked delivery receipts."""
 
+import asyncio
 import json
 import re
 from hashlib import sha256
@@ -157,6 +158,7 @@ class HarnessTools:
         self.stalled = {}
         self.written = {}
         self.pending_questions = 0
+        self._turn_calls = None
 
     def sync_ledger(self, tx):
         sync = self.hooks.get("sync_ledger")
@@ -497,6 +499,19 @@ class HarnessTools:
         self.written[self.actor] = written
         return selected, refs
 
+    def callback_status(self, calls, ordinal):
+        """Only a batch that entered record_decision can own the current turn."""
+        if calls is not self._turn_calls:
+            return dict(turn=None, action_recorded=False, delivery_confirmed=False)
+        with self.store.transaction(write=False) as tx:
+            recorded = any(a["ordinal"] == ordinal for a in tx.actions(self.case, self.turn))
+            confirmed = any(
+                [self.turn, ordinal] in e["payload"].get("acknowledged_feedback", ())
+                for e in tx.diagnosis_events(self.case)
+                if e["kind"] == "provider_response" and e["payload"]["actor"] == self.actor
+            )
+        return dict(turn=self.turn, action_recorded=recorded, delivery_confirmed=confirmed)
+
     async def invoke(self, calls, ordinal, wire):
         self.reminder = None
         name, args, call_id = calls[ordinal]
@@ -517,6 +532,7 @@ class HarnessTools:
             )
             selected, refs = self.record_decision(turn, wire, reply)
             self.turn = turn
+            self._turn_calls = calls
             self.previous = []
             new_refs = {(self.actor, "ref", pin) for pin in refs} - self.seen
             self.seen.update(new_refs)
@@ -571,7 +587,15 @@ class HarnessTools:
                     receipt = _written_rows(tx, self.case, event)
         if isinstance(event, tuple):
             run, commit = event
-            value = await run()
+            try:
+                value = await run()
+            except asyncio.CancelledError:
+                with self.store.transaction() as tx:
+                    complete_external(
+                        tx, self.case, turn, ordinal, commit, None, "CANCELLED",
+                        registry=self.hooks["tools"],
+                    )
+                raise
             with self.store.transaction() as tx:
                 event = complete_external(
                     tx, self.case, turn, ordinal, commit, value, None, registry=self.hooks["tools"]
@@ -814,7 +838,6 @@ class HarnessTools:
 
 async def run_harness_case(store, case_id, roles, hooks, model, limits, finish):
     """Schedule only at SDK idle boundaries. DSH owns all within-session model steps."""
-    import asyncio
     from time import time
 
     from anthill.case.records import CaseStatus
